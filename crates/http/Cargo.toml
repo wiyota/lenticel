@@ -1,0 +1,20 @@
+[package]
+name = "lenticel-http"
+description = "Effect port: sends each outbound request of a turn once and replays its outcome after a crash."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+lenticel-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
