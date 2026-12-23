@@ -418,6 +418,7 @@ impl<'a> Life<'a> {
             .effects(generation, &opened, event.text())
             .ok_or(Death::Final(Stopped::Quarantined(turn)))?;
         ports.effects.begin(effects);
+        tracing::debug!(%turn, attempt = opened.attempts(), "turn opened");
         ports.control.begin(turn).await?;
         self.running = Some(Running {
             turn,
@@ -494,6 +495,7 @@ impl<'a> Life<'a> {
         let commit = TurnCommit::new(generation, running.turn, step, origin, &draft);
         store.commit_turn(&commit.with_consumed(&consumed))?;
         self.position = next;
+        tracing::debug!(turn = %running.turn, requests = consumed.len(), "turn committed");
         self.deadline = None;
         source.committed();
         Ok(())

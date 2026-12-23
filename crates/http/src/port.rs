@@ -177,6 +177,7 @@ impl EffectPort {
         }
         let Some(turn) = &mut self.turn else {
             store.verify_generation(self.generation)?;
+            tracing::debug!(request = %self.sender.destination().key(&outbound), "request outside of a turn");
             let sender = self.sender.clone();
             let _exchange = self.exchanges.spawn(async move {
                 respond(reply, sender.send(outbound).await);

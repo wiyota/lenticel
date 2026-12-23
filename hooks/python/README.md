@@ -20,13 +20,20 @@ control protocol:
 - **Tells when a turn is over.** Work that starts from data on a `LENTICEL_EVENTS` connection
   belongs to the open turn: callbacks, and tasks until they end. A task that was there before, such
   as the one that reads the events, belongs to the turn until it waits again on the same line as
-  before the event. Timers alone do not hold a turn open, but a task that sleeps does.
+  before the event.
+
+A handler may also wait for another event, such as a click on a button it has just sent. That event
+comes in a later turn, so a turn is also over when its tasks have done nothing but wait for one
+second. Not counted as waiting: a request on another connection without an answer, a thread or
+subprocess that the turn started, and a sleep of up to 5 seconds. What the task does later belongs
+to the turn whose event wakes it. If the program dies before that, the rest of the handler is lost,
+as it is without Lenticel.
 
 ## Known limits
 
 - One event loop, and it has to be asyncio's own on Unix. `uvloop` is not followed.
-- A resolver that does not ask the operating system, such as `aiodns`, is not redirected.
-- A resident task that does not come back to the line where the event woke it keeps the turn open
-  until the runner's timeout.
-- Threads count only while a task waits for them.
+- Of the resolvers that do not ask the operating system, only `aiodns` is redirected.
+- An answer that pauses for more than a second, such as a slow stream, can end the turn early when
+  it does not come through Lenticel. So can a library that does not use asyncio's own connections.
+- A thread counts only if it was started with `run_in_executor` or `asyncio.to_thread`.
 - The program's own `sitecustomize` module is not loaded.

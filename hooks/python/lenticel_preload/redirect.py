@@ -10,6 +10,8 @@ import ssl
 import weakref
 from dataclasses import dataclass
 
+from .imports import after_import
+
 
 @dataclass(frozen=True)
 class Route:
@@ -100,6 +102,19 @@ class _PlainObject:
         return None
 
 
+def _answer_literally(resolver, stand_in) -> None:
+    """Has aiodns, which asks DNS servers itself, look up addresses for routed hosts."""
+    for name in ("getaddrinfo", "gethostbyname"):
+        if (resolve := getattr(resolver, name, None)) is not None:
+            setattr(
+                resolver,
+                name,
+                lambda self, host, *args, _resolve=resolve, **kwargs: _resolve(
+                    self, stand_in(host) or host, *args, **kwargs
+                ),
+            )
+
+
 def install(events: list[Route], routes: list[Route]) -> None:
     """Redirects `routes` and `events`, and remembers the sockets of the latter."""
     ordered = [(route, True) for route in events] + [(route, False) for route in routes]
@@ -184,6 +199,7 @@ def install(events: list[Route], routes: list[Route]) -> None:
             return self
 
     socket.getaddrinfo = getaddrinfo
+    after_import("aiodns", lambda module: _answer_literally(module.DNSResolver, stand_in))
     socket.socket = Socket
     ssl.SSLContext.wrap_socket = plain_socket
     ssl.SSLContext.wrap_bio = plain_bio

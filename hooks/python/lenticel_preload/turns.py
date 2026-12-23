@@ -7,12 +7,22 @@ as long as the program. So the cause is followed from callback to callback.
 A task that the turn created is work until it ends. A task that was there
 before, such as the one that reads the events, is work from the moment the turn
 wakes it until it waits again where the turn found it.
+
+Some handlers wait for another event, such as an answer to a question. That
+event only comes in another turn, so a turn is also over when its tasks do
+nothing but wait: no callback, connection, thread or process is busy for it.
 """
 
 import asyncio
 import threading
+import time
 import weakref
-from asyncio import base_events, events, selector_events
+from asyncio import base_events, base_subprocess, events, futures, selector_events
+
+# How long tasks have to do nothing but wait before the turn is over without them.
+PATIENCE = 1.0
+# Longest sleep of a task that the turn waits for.
+LONGEST_SLEEP = 5.0
 
 
 class Turn:
@@ -20,8 +30,17 @@ class Turn:
 
     def __init__(self, name: str) -> None:
         self.name = name
-        self.pending: set[int] = set()
+        # Tasks may turn out to wait for another event. Other work ends by itself.
+        self.tasks: set[int] = set()
+        self.busy: set[int] = set()
         self.waiter = None
+        self.last_active = time.monotonic()
+        # Another turn began. What is left of this one is background work.
+        self.is_past = False
+
+    def is_waiting(self) -> bool:
+        """Whether its tasks do nothing but wait."""
+        return not self.busy and time.monotonic() - self.last_active >= PATIENCE
 
 
 class Resident:
@@ -31,6 +50,10 @@ class Resident:
         # Where the task waited when an event woke it.
         self.rests: set[tuple] = set()
         self.turn: Turn | None = None
+
+
+class Connecting:
+    """A connection that is being opened."""
 
 
 class Turns:
@@ -46,12 +69,16 @@ class Turns:
         self._residents: "weakref.WeakKeyDictionary[asyncio.Task, Resident]" = (
             weakref.WeakKeyDictionary()
         )
+        # What a turn waits for, other than its tasks and callbacks.
+        self._occupied: "weakref.WeakKeyDictionary[object, Turn]" = weakref.WeakKeyDictionary()
         # By id, because timer handles are equal when their times are.
         self._handles: dict[int, tuple[Turn, weakref.ref]] = {}
 
     def begin(self, name: str) -> None:
         """Events that arrive from now on belong to turn `name`."""
         with self._lock:
+            if self._current is not None:
+                self._current.is_past = True
             self._current = Turn(name)
 
     def when_idle(self, name: str, done) -> None:
@@ -62,6 +89,20 @@ class Turns:
                 return
             turn.waiter = done
             self._check(turn)
+        self._check_later(turn)
+
+    def _check_later(self, turn: Turn) -> None:
+        """Checks until the turn is over, because a turn that waits causes nothing."""
+        if turn.waiter is None or turn.is_past:
+            return
+        timer = threading.Timer(PATIENCE / 4, self._check_again, [turn])
+        timer.daemon = True
+        timer.start()
+
+    def _check_again(self, turn: Turn) -> None:
+        with self._lock:
+            self._check(turn)
+        self._check_later(turn)
 
     def install(self, is_event_socket) -> None:
         """Watches every event loop that is created from now on."""
@@ -69,11 +110,20 @@ class Turns:
         init, run, cancel = events.Handle.__init__, events.Handle._run, events.Handle.cancel
         create_task = base_events.BaseEventLoop.create_task
         transport = selector_events._SelectorSocketTransport
-        read_ready = transport._read_ready
+        read_ready, write = transport._read_ready, transport.write
+        writelines, lost = transport.writelines, transport._call_connection_lost
+        timer_init = events.TimerHandle.__init__
 
         def handle_init(handle, callback, args, loop, context=None):
             init(handle, callback, args, loop, context)
             turns._scheduled(handle)
+
+        def timer_handle_init(handle, when, callback, args, loop, context=None):
+            timer_init(handle, when, callback, args, loop, context)
+            # Other timers do not hold a turn open: libraries set many as timeouts.
+            is_sleep = callback is futures._set_result_unless_cancelled
+            if is_sleep and when - loop.time() <= LONGEST_SLEEP:
+                turns._keep_busy(handle)
 
         def handle_run(handle):
             before, turns._cause = turns._cause, turns._turn_of(handle)
@@ -98,18 +148,74 @@ class Turns:
             if turn is not None and not task.done():
                 turns._tasks[task] = turn
                 turns._start(turn, task)
-                task.add_done_callback(lambda done: turns._finish(turn, id(done)))
+                task.add_done_callback(turns._ended)
             return task
 
         def transport_read_ready(self):
             before = turns._cause
             if is_event_socket(self._sock):
                 turns._cause = turns._current
+            else:
+                turns._idle(self)
             try:
                 return read_ready(self)
             finally:
                 turns._cause = before
 
+        # A connection is busy from a request until data comes back.
+        def transport_write(self, data):
+            if not is_event_socket(self._sock):
+                turns._occupy(self)
+            return write(self, data)
+
+        def transport_writelines(self, data):
+            if not is_event_socket(self._sock):
+                turns._occupy(self)
+            return writelines(self, data)
+
+        def transport_lost(self, error):
+            turns._idle(self)
+            return lost(self, error)
+
+        def busy_while(method):
+            async def call(*args, **kwargs):
+                work = Connecting()
+                turns._occupy(work)
+                try:
+                    return await method(*args, **kwargs)
+                finally:
+                    turns._idle(work)
+
+            return call
+
+        run_in_executor = base_events.BaseEventLoop.run_in_executor
+
+        def loop_run_in_executor(loop, executor, function, *args):
+            job = run_in_executor(loop, executor, function, *args)
+            if turns._occupy(job):
+                job.add_done_callback(turns._idle)
+            return job
+
+        subprocess = base_subprocess.BaseSubprocessTransport
+        process_init, process_exited = subprocess.__init__, subprocess._process_exited
+
+        def subprocess_init(self, *args, **kwargs):
+            process_init(self, *args, **kwargs)
+            turns._occupy(self)
+
+        def subprocess_exited(self, returncode):
+            turns._idle(self)
+            return process_exited(self, returncode)
+
+        subprocess.__init__ = subprocess_init
+        subprocess._process_exited = subprocess_exited
+        base_events.BaseEventLoop.run_in_executor = loop_run_in_executor
+        selector_loop = selector_events.BaseSelectorEventLoop
+        selector_loop.sock_connect = busy_while(selector_loop.sock_connect)
+        transport.write = transport_write
+        transport.writelines = transport_writelines
+        transport._call_connection_lost = transport_lost
+        events.TimerHandle.__init__ = timer_handle_init
         events.Handle.__init__ = handle_init
         events.Handle._run = handle_run
         events.Handle.cancel = handle_cancel
@@ -121,7 +227,8 @@ class Turns:
             task = asyncio.current_task()
         except RuntimeError:
             return None  # Another thread than the event loop's.
-        return self._tasks.get(task, self._cause) if task else self._cause
+        turn = self._tasks.get(task, self._cause) if task else self._cause
+        return None if turn is None or turn.is_past else turn
 
     def _scheduled(self, handle: events.Handle) -> None:
         turn = self._cause_now()
@@ -129,20 +236,43 @@ class Turns:
             return
         key = id(handle)
         self._handles[key] = (turn, weakref.ref(handle, lambda _: self._dropped(key)))
-        # A timer alone does not hold a turn open: libraries set many as
-        # timeouts. A task that sleeps does, because the task is counted.
         if not isinstance(handle, events.TimerHandle):
-            self._start(turn, handle)
+            self._keep_busy(handle)
+
+    def _keep_busy(self, handle: events.Handle) -> None:
+        if (turn := self._turn_of(handle)) is not None:
+            with self._lock:
+                turn.busy.add(id(handle))
+
+    def _occupy(self, work: object) -> bool:
+        """The turn has to wait for `work`, until `_idle`."""
+        turn = self._cause_now()
+        if turn is None:
+            return False
+        with self._lock:
+            self._occupied[work] = turn
+            turn.busy.add(id(work))
+        return True
+
+    def _idle(self, work: object) -> None:
+        if (turn := self._occupied.pop(work, None)) is not None:
+            self._finish(turn, id(work))
 
     def _turn_of(self, handle: events.Handle) -> Turn | None:
-        return self._handles.get(id(handle), (None, None))[0]
+        turn = self._handles.get(id(handle), (None, None))[0]
+        return None if turn is None or turn.is_past else turn
 
     def _dropped(self, key: int) -> None:
         if entry := self._handles.pop(key, None):
             self._finish(entry[0], key)
 
     def _wakes(self, task: asyncio.Task) -> None:
-        if self._cause is None or task in self._tasks:
+        if self._cause is None or self._tasks.get(task) is self._cause:
+            return
+        if task in self._tasks and task not in self._residents:
+            # A task of an earlier turn got the event that it waited for.
+            self._tasks[task] = self._cause
+            self._start(self._cause, task)
             return
         resident = self._residents.setdefault(task, Resident())
         resident.rests.add(_place(task))
@@ -159,21 +289,26 @@ class Turns:
             self._tasks.pop(task, None)
             self._finish(turn, id(task))
 
-    def _start(self, turn: Turn, work: object) -> None:
+    def _ended(self, task: asyncio.Task) -> None:
+        if (turn := self._tasks.pop(task, None)) is not None:
+            self._finish(turn, id(task))
+
+    def _start(self, turn: Turn, task: asyncio.Task) -> None:
         with self._lock:
-            turn.pending.add(id(work))
+            turn.tasks.add(id(task))
 
     def _finish(self, turn: Turn, work: int) -> None:
         with self._lock:
-            turn.pending.discard(work)
+            turn.tasks.discard(work)
+            turn.busy.discard(work)
+            turn.last_active = time.monotonic()
             self._check(turn)
 
     def _check(self, turn: Turn) -> None:
-        if turn.waiter is None or turn.pending:
+        if turn.waiter is None or turn.busy or (turn.tasks and not turn.is_waiting()):
             return
+        # It stays the current turn: the runner may still wait for one of its requests.
         waiter, turn.waiter = turn.waiter, None
-        if self._current is turn:
-            self._current = None
         waiter()
 
 
