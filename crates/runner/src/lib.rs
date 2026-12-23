@@ -15,4 +15,4 @@ mod source;
 mod worker;
 
 pub use guest::Program;
-pub use worker::{DiscordWorker, Stopped, run};
+pub use worker::{DiscordWorker, FailedEvent, Stopped, run};

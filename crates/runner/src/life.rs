@@ -17,7 +17,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::control::{Control, Report};
 use crate::source::{Event, SessionChange, Source};
-use crate::worker::{DiscordWorker, Requests, Stopped};
+use crate::worker::{DiscordWorker, FailedEvent, Requests, Stopped};
 
 /// The host that the program's Gateway connections go to. Any would do: the hook redirects them.
 const GATEWAY: &str = "wss://gateway.discord.gg";
@@ -404,7 +404,7 @@ impl<'a> Life<'a> {
         &mut self,
         ports: &mut Ports,
         store: &mut impl PlotStore,
-        source: &Source,
+        source: &mut Source,
     ) -> Result<(), Death> {
         let is_ready = matches!(ports.gateway, Gateway::Live(_)) && ports.control.is_connected();
         let (None, true, Some(event)) = (&self.running, is_ready, source.next()) else {
@@ -414,10 +414,9 @@ impl<'a> Life<'a> {
         let trigger = TurnTrigger::Upstream(event.cursor().clone());
         let opened = store.open_turn(generation, self.position, trigger)?;
         let turn = opened.turn();
-        let effects = self
-            .worker
-            .effects(generation, &opened, event.text())
-            .ok_or(Death::Final(Stopped::Quarantined(turn)))?;
+        let Some(effects) = self.worker.effects(generation, &opened, event.text()) else {
+            return self.give_up(turn, store, source);
+        };
         ports.effects.begin(effects);
         tracing::debug!(%turn, attempt = opened.attempts(), "turn opened");
         let seed = self.worker.seed(event.text());
@@ -428,6 +427,26 @@ impl<'a> Life<'a> {
             is_waiting_for_requests: Draining::No,
         });
         self.extend_turn(ports);
+        Ok(())
+    }
+
+    /// Handles an event that failed as often as it may.
+    fn give_up(
+        &mut self,
+        turn: TurnId,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> Result<(), Death> {
+        let (FailedEvent::Skip, Some(event)) = (self.worker.failed_event(), source.next()) else {
+            return Err(Death::Final(Stopped::Quarantined(turn)));
+        };
+        let next = InputPos::new(turn.get());
+        let step = CursorAdvance::try_new(self.position, next)?;
+        let origin = TurnOrigin::Upstream(event.cursor());
+        store.skip_poison_turn(self.snapshot.generation(), turn, step, origin)?;
+        self.position = next;
+        source.committed();
+        tracing::error!(%turn, "gave up an event that failed too often");
         Ok(())
     }
 

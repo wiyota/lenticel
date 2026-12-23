@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use lenticel_core::{AmbiguousPolicy, InputPos, MemoryPlot, PlotStore as _};
-use lenticel_runner::{DiscordWorker, Program, Stopped, run};
+use lenticel_runner::{DiscordWorker, FailedEvent, Program, Stopped, run};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -188,7 +188,9 @@ async fn a_bot_that_keeps_dying_answers_everything_once() {
 async fn an_event_that_always_kills_the_bot_is_quarantined() {
     let discord = Discord::start(&["say a", "poison", "say b"]).await;
     let marks = tempfile::tempdir().expect("directory");
-    let worker = worker(&discord, &marks).max_attempts(2);
+    let worker = worker(&discord, &marks)
+        .max_attempts(2)
+        .on_failure(FailedEvent::Stop);
     let mut plot = MemoryPlot::new();
     let stopped = timeout(LIMIT, run(&mut plot, &worker)).await;
     let Ok(Stopped::Quarantined(turn)) = stopped else {
@@ -204,6 +206,7 @@ async fn a_turn_that_hangs_is_tried_again() {
     let marks = tempfile::tempdir().expect("directory");
     let worker = worker(&discord, &marks)
         .max_attempts(2)
+        .on_failure(FailedEvent::Stop)
         .on_ambiguity(AmbiguousPolicy::RetrySend)
         .turn_timeout(Duration::from_millis(200));
     let stopped = timeout(LIMIT, run(&mut MemoryPlot::new(), &worker)).await;
@@ -219,6 +222,7 @@ async fn a_turn_that_takes_another_path_is_noticed_soon() {
     let marks = tempfile::tempdir().expect("directory");
     let worker = worker(&discord, &marks)
         .max_attempts(2)
+        .on_failure(FailedEvent::Stop)
         .hold_timeout(Duration::from_millis(300));
     // The turn itself may be silent for much longer than this test takes.
     let stopped = timeout(LIMIT, run(&mut MemoryPlot::new(), &worker)).await;
@@ -227,4 +231,15 @@ async fn a_turn_that_takes_another_path_is_noticed_soon() {
         "{stopped:?}"
     );
     assert_eq!(discord.received(), ["a"], "the other answer is not sent");
+}
+
+#[tokio::test]
+async fn an_event_that_failed_too_often_is_skipped() {
+    let discord = Discord::start(&["say a", "poison", "say b"]).await;
+    let marks = tempfile::tempdir().expect("directory");
+    let worker = worker(&discord, &marks).max_attempts(2);
+    let mut plot = MemoryPlot::new();
+    run_until(&mut plot, &worker, &discord, 2).await;
+    assert_eq!(discord.received(), ["a", "b"], "the bot goes on");
+    assert_eq!(plot.committed_pos(), InputPos::new(3), "no event is left");
 }
