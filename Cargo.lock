@@ -376,6 +376,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lenticel-http"
+version = "0.0.1"
+dependencies = [
+ "lenticel-core",
+ "proptest",
+]
+
+[[package]]
 name = "lenticel-ws"
 version = "0.0.1"
 dependencies = [
