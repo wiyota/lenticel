@@ -19,6 +19,14 @@ use crate::source::Source;
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
+/// Whether the requests of a turn go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Requests {
+    Going,
+    /// One waits for another that an earlier attempt sent.
+    Held,
+}
+
 /// A Discord bot and the limits it runs under.
 #[derive(Clone)]
 pub struct DiscordWorker {
@@ -30,13 +38,15 @@ pub struct DiscordWorker {
     policy: AmbiguousPolicy,
     max_attempts: u32,
     turn_timeout: Duration,
+    hold_timeout: Duration,
 }
 
 impl DiscordWorker {
     /// `program` as the bot with `token`, which the program itself never sees.
     ///
     /// By default a request that may or may not have been sent stops the
-    /// runner, an event is tried 5 times, and a turn may be silent for 5 minutes.
+    /// runner, an event is tried 5 times, and a turn may be silent for 5 minutes,
+    /// or for 30 seconds if it does not repeat what an earlier attempt sent.
     #[must_use]
     pub fn new(program: Program, token: impl Into<String>) -> Self {
         Self {
@@ -48,6 +58,7 @@ impl DiscordWorker {
             policy: AmbiguousPolicy::Halt,
             max_attempts: 5,
             turn_timeout: Duration::from_secs(300),
+            hold_timeout: Duration::from_secs(30),
         }
     }
 
@@ -82,6 +93,14 @@ impl DiscordWorker {
     #[must_use]
     pub const fn turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout;
+        self
+    }
+
+    /// How long a turn that runs again may go without a request while a new one waits for those
+    /// of the earlier attempt. The program is killed then, because it probably took another path.
+    #[must_use]
+    pub const fn hold_timeout(mut self, timeout: Duration) -> Self {
+        self.hold_timeout = timeout;
         self
     }
 
@@ -135,8 +154,12 @@ impl DiscordWorker {
         Seed::of(&self.token, event.as_bytes())
     }
 
-    pub(crate) const fn longest_silence(&self) -> Duration {
-        self.turn_timeout
+    /// How long an open turn may be silent.
+    pub(crate) fn longest_silence(&self, requests: Requests) -> Duration {
+        match requests {
+            Requests::Going => self.turn_timeout,
+            Requests::Held => self.hold_timeout.min(self.turn_timeout),
+        }
     }
 }
 

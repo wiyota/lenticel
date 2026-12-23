@@ -101,6 +101,12 @@ impl EffectPort {
         self.turn.as_ref().is_some_and(TurnEffects::is_sending)
     }
 
+    /// Whether a request waits for one that the container has not repeated yet.
+    #[must_use]
+    pub fn is_holding(&self) -> bool {
+        self.turn.as_ref().is_some_and(TurnEffects::is_holding)
+    }
+
     /// The container is dead: records the outcomes of the requests it left behind.
     ///
     /// Called before the next generation is claimed, this leaves no request

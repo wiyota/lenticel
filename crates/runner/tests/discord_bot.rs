@@ -212,3 +212,19 @@ async fn a_turn_that_hangs_is_tried_again() {
         "{stopped:?}"
     );
 }
+
+#[tokio::test]
+async fn a_turn_that_takes_another_path_is_noticed_soon() {
+    let discord = Discord::start(&["differ a"]).await;
+    let marks = tempfile::tempdir().expect("directory");
+    let worker = worker(&discord, &marks)
+        .max_attempts(2)
+        .hold_timeout(Duration::from_millis(300));
+    // The turn itself may be silent for much longer than this test takes.
+    let stopped = timeout(LIMIT, run(&mut MemoryPlot::new(), &worker)).await;
+    assert!(
+        matches!(stopped, Ok(Stopped::Quarantined(_))),
+        "{stopped:?}"
+    );
+    assert_eq!(discord.received(), ["a"], "the other answer is not sent");
+}

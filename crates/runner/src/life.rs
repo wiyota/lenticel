@@ -17,7 +17,7 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::control::{Control, Report};
 use crate::source::{Event, SessionChange, Source};
-use crate::worker::{DiscordWorker, Stopped};
+use crate::worker::{DiscordWorker, Requests, Stopped};
 
 /// The host that the program's Gateway connections go to. Any would do: the hook redirects them.
 const GATEWAY: &str = "wss://gateway.discord.gg";
@@ -243,6 +243,9 @@ impl<'a> Life<'a> {
     ) -> Result<(), Death> {
         match input {
             Input::Gone => Err(restart("the program ended")),
+            Input::Overdue if ports.effects.is_holding() => Err(restart(
+                "the program did not repeat a request of an earlier attempt",
+            )),
             Input::Overdue => Err(restart("the program did not answer in time")),
             Input::Connected(connection) => {
                 self.lost_connection()?;
@@ -260,7 +263,7 @@ impl<'a> Life<'a> {
             Input::Request(None) => Err(restart("the effect port stopped")),
             Input::Request(Some(request)) => {
                 ports.effects.handle(store, request)?;
-                self.extend_turn();
+                self.extend_turn(ports);
                 self.wait_again(ports).await
             }
             Input::Report(report) => self.report(report, ports, store, source),
@@ -424,13 +427,18 @@ impl<'a> Life<'a> {
             event: event.clone(),
             is_waiting_for_requests: Draining::No,
         });
-        self.extend_turn();
+        self.extend_turn(ports);
         Ok(())
     }
 
-    fn extend_turn(&mut self) {
+    fn extend_turn(&mut self, ports: &Ports) {
         if self.running.is_some() {
-            self.deadline = after(self.worker.longest_silence());
+            let requests = if ports.effects.is_holding() {
+                Requests::Held
+            } else {
+                Requests::Going
+            };
+            self.deadline = after(self.worker.longest_silence(requests));
         }
     }
 
