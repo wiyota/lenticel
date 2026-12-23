@@ -1,0 +1,10 @@
+{
+  "name": "lenticel-discord-trial",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Kills a Discord bot again and again, and counts its answers.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": { "discord.js": "14.28.1" }
+}

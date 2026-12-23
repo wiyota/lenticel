@@ -21,8 +21,11 @@ postcard.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+lenticel-runner.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [lints]
 workspace = true
