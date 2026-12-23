@@ -8,10 +8,13 @@
 // Several routes are separated by commas. See README.md for the control protocol.
 'use strict';
 
+const { Socket } = require('node:net');
+
 const { redirect } = require('./redirect.cjs');
 const { Turns } = require('./turns.cjs');
 
 const turns = new Turns();
+turns.watch(Socket);
 redirect({
   events: process.env.LENTICEL_EVENTS,
   routes: process.env.LENTICEL_ROUTES,

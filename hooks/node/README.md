@@ -16,8 +16,14 @@ It does two things:
   them. TLS ends there: the program believes it has a secure connection, and Lenticel opens the real
   one.
 - **Tells when a turn is over.** Work that starts from data on a `LENTICEL_EVENTS` connection
-  belongs to the open turn: promises, one-shot timers, file and DNS operations, child processes. The
-  turn is over when all of it has finished. Repeating and unref'd timers count as background work.
+  belongs to the open turn: promises, one-shot timers, file and DNS operations, requests on other
+  connections, child processes. The turn is over when all of it has finished. Timers that repeat, are
+  unref'd or take more than 5 seconds count as background work.
+
+A handler may also wait for another event, such as a click on a button it has just sent. That event
+comes in a later turn, so a turn is also over when only promises are left and nothing has happened
+for one second. What the handler does later belongs to the turn that is open then. If the program
+dies before that, the rest of the handler is lost, as it is without Lenticel.
 
 ## Control protocol
 
@@ -39,7 +45,11 @@ over the work.
 
 ## Known limits
 
-- A promise that never settles keeps the turn open until the runner's timeout.
-- Callback code that waits without a promise is not seen when it waits on a connection opened
-  before the turn, on `zlib`, or on a library's own `AsyncResource`.
+- A request that the other side never answers, such as a line sent to a log server, keeps the turn
+  open until the runner's timeout.
+- An answer that pauses for more than a second, such as a slow stream, can end the turn early when it
+  does not come through Lenticel. So can work of that length on HTTP/2, in `zlib`, or in a library's
+  own threads.
+- Work that an earlier turn left waiting and that goes on for another reason than an event, such as
+  a timer, still belongs to the turn that is open then.
 - Worker threads and child Node.js processes are not followed.
