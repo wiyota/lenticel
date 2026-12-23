@@ -8,9 +8,12 @@
 ///   `effectiveResumeCursor`): opening or resetting a session stores
 ///   `(sessionEpoch, sessionStartCursor)` atomically. Before any turn commits
 ///   in `sessionEpoch`, `effectiveResumeCursor` resolves to `sessionStartCursor`
-///   (ignoring stale `committedCursorPos` from an older epoch); `commitTurn`
-///   advances `(committedCursorEpoch, committedCursorPos)` without skipping
+///   (ignoring stale `upstreamCursorPos` from an older epoch); `commitTurn`
+///   advances `(upstreamCursorEpoch, upstreamCursorPos)` without skipping
 ///   queued uncommitted events.
+/// - Kept events (`plot.inbox`, `keepUpstreamEvent`): an upstream such as Discord forgets
+///   what it was told arrived. Its events are durable before that, and outlive the runner
+///   and the session.
 /// - Turn identity (`plot.open`, `openTurn`): the effect journal and the attempt
 ///   count belong to one event, not to a position. Another event may take the
 ///   position only when the turn holding it is abandoned (`isAbandoned`): its
@@ -111,8 +114,10 @@ module lenticel {
     open: OpenTurn,
     sessionEpoch: int,
     sessionStartCursor: int,
-    committedCursorEpoch: int,
-    committedCursorPos: int,
+    upstreamCursorEpoch: int,
+    upstreamCursorPos: int,
+    // Events kept before their turns end, oldest first.
+    inbox: List[Event],
     data: int -> int,
     effects: Slot -> JournalEntry,
     // Ghost: the event that wrote each journal entry (not stored by the code).
@@ -158,11 +163,11 @@ module lenticel {
   pure val EmptyDraft: int -> StagedValue =
     Keys.mapBy(_ => Untouched)
 
-  /// Mirrors `PlotSnapshot::effective_resume_point`: uses `committedCursorPos`
+  /// Mirrors `PlotSnapshot::effective_resume_point`: uses `upstreamCursorPos`
   /// iff its epoch matches `sessionEpoch`, else `sessionStartCursor`.
   pure def effectiveResumeCursor(p: PlotState): int =
-    if (p.committedCursorEpoch == p.sessionEpoch) {
-      p.committedCursorPos
+    if (p.upstreamCursorEpoch == p.sessionEpoch) {
+      p.upstreamCursorPos
     } else {
       p.sessionStartCursor
     }
@@ -176,10 +181,14 @@ module lenticel {
   pure def requestOf(e: Event, s: Slot): Request =
     { event: e, fp: s.fp, occ: s.occ }
 
-  /// Mirrors `OpenTurn::is_abandoned`: the container that ran the turn is gone,
+  pure def isKept(p: PlotState, e: Event): bool =
+    p.inbox.select(kept => kept == e).length() > 0
+
+  /// Mirrors `OpenTurn::is_abandoned`, and the inbox that `discard_abandoned` looks at first: the container that ran the turn is gone,
   /// and its event cannot be delivered again.
   pure def isAbandoned(p: PlotState, g: int): bool = and {
     p.open.openedBy < g,
+    not(isKept(p, p.open.event)),
     or {
       not(isUpstream(p.open.event)),
       p.open.event.epoch != p.sessionEpoch,
@@ -194,10 +203,13 @@ module lenticel {
     p.open.openedBy == g,
   }
 
-  /// Upstream cursor after `e` commits or is skipped; internal turns leave it alone.
+  /// Mirrors `finish_event`: a kept event leaves the inbox; the cursor is past it already.
+  /// The end of another upstream event moves the cursor; internal turns leave it alone.
   pure def advanceCursor(p: PlotState, e: Event): PlotState =
-    if (isUpstream(e)) {
-      { ...p, committedCursorEpoch: e.epoch, committedCursorPos: e.cursor }
+    if (isKept(p, e)) {
+      { ...p, inbox: p.inbox.select(kept => kept != e) }
+    } else if (isUpstream(e) and p.inbox.length() == 0) {
+      { ...p, upstreamCursorEpoch: e.epoch, upstreamCursorPos: e.cursor }
     } else p
 
   pure def isEmptyEntry(entry: JournalEntry): bool =
@@ -337,6 +349,10 @@ module lenticel {
   /// Number of upstream events received in the active `plot.sessionEpoch`
   /// (committed + queued in Connection-port memory).
   var epochEventsReceived: int
+  /// Upstream sends nothing up to here again: it was acknowledged, or sent again once.
+  var forgottenCursor: int
+  /// Ghost: every event that was ever kept, in order.
+  var keptLog: List[Event]
   var worldSends: List[WorldSend]
   var commitLog: List[CommitEvent]
   var mutationLog: List[MutationAudit]
@@ -353,8 +369,9 @@ module lenticel {
       open: NoTurn,
       sessionEpoch: 0,
       sessionStartCursor: 0,
-      committedCursorEpoch: 0,
-      committedCursorPos: 0,
+      upstreamCursorEpoch: 0,
+      upstreamCursorPos: 0,
+      inbox: List(),
       data: Keys.mapBy(_ => 0),
       effects: AllSlots.mapBy(_ => EmptySlot),
       writtenFor: AllSlots.mapBy(_ => NoEvent),
@@ -364,6 +381,8 @@ module lenticel {
       draft: EmptyDraft,
     }),
     epochEventsReceived' = 0,
+    forgottenCursor' = 0,
+    keptLog' = List(),
     worldSends' = List(),
     commitLog' = List(),
     mutationLog' = List(),
@@ -379,8 +398,51 @@ module lenticel {
     plot.sessionEpoch > 0,
     epochEventsReceived < MaxTurn,
     epochEventsReceived' = epochEventsReceived + 1,
+    forgottenCursor' = forgottenCursor,
+    keptLog' = keptLog,
     plot' = plot,
     workers' = workers,
+    worldSends' = worldSends,
+    commitLog' = commitLog,
+    mutationLog' = mutationLog,
+    explicitRetries' = explicitRetries,
+  }
+
+  /// `receive`: keeps the event after the resume cursor, before upstream hears of it, also
+  /// while a turn is open. Only then may upstream forget it.
+  action keepUpstreamEvent(g: int): bool = {
+    val event = { epoch: plot.sessionEpoch, cursor: effectiveResumeCursor(plot) + 1 }
+    all {
+      plot.sessionEpoch > 0,
+      plot.generation == g,
+      event.cursor <= plot.sessionStartCursor + epochEventsReceived,
+      plot' = {
+        ...plot,
+        inbox: plot.inbox.append(event),
+        upstreamCursorEpoch: event.epoch,
+        upstreamCursorPos: event.cursor,
+      },
+      workers' = workers,
+      epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog.append(event),
+      worldSends' = worldSends,
+      commitLog' = commitLog,
+      mutationLog' = mutationLog.append({ writerGen: g, plotGen: plot.generation }),
+      explicitRetries' = explicitRetries,
+    }
+  }
+
+  /// A heartbeat or a `Resume` names the resume cursor, and upstream forgets what is before.
+  /// (That a `Resume` also makes it forget what it sends in answer is not modelled: a runner
+  /// that dies before it keeps that loses the session, whatever the Plot does.)
+  action acknowledgeUpstream: bool = all {
+    plot.sessionEpoch > 0,
+    forgottenCursor' = effectiveResumeCursor(plot),
+    plot' = plot,
+    workers' = workers,
+    epochEventsReceived' = epochEventsReceived,
+    keptLog' = keptLog,
     worldSends' = worldSends,
     commitLog' = commitLog,
     mutationLog' = mutationLog,
@@ -399,6 +461,8 @@ module lenticel {
         draft: EmptyDraft,
       }),
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       mutationLog' = mutationLog.append({ writerGen: nextGen, plotGen: nextGen }),
@@ -421,6 +485,8 @@ module lenticel {
         workers' = workers.put(g, { phase: Halted, draft: EmptyDraft })
       },
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       mutationLog' = mutationLog,
@@ -437,6 +503,8 @@ module lenticel {
       plot' = plot,
       workers' = workers.put(g, { phase: Halted, draft: EmptyDraft }),
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       mutationLog' = mutationLog,
@@ -446,12 +514,12 @@ module lenticel {
 
   /// `save_session_bootstrap` for a newly established or reset upstream session:
   /// atomically records `(sessionEpoch + 1, startCursor)` without overwriting
-  /// `committedCursorEpoch` / `committedCursorPos`. Refused (here: disabled) while
-  /// this worker runs an upstream turn, which could no longer commit.
+  /// `upstreamCursorEpoch` / `upstreamCursorPos`. Refused (here: disabled) while
+  /// this worker runs an upstream turn that is not kept, which could no longer commit.
   action openNewSession(g: int, startCursor: int): bool = {
     val w = workers.get(g)
     all {
-      isReadyPhase(w.phase) or (isActivePhase(w.phase) and not(isUpstream(activePayload(w.phase).event))),
+      isReadyPhase(w.phase) or (isActivePhase(w.phase) and (not(isUpstream(activePayload(w.phase).event)) or isKept(plot, activePayload(w.phase).event))),
       plot.sessionEpoch < 2,
       if (plot.generation == g) all {
         plot' = {
@@ -461,11 +529,15 @@ module lenticel {
         },
         workers' = workers,
         epochEventsReceived' = 1,
+        forgottenCursor' = startCursor,
+        keptLog' = keptLog,
         mutationLog' = mutationLog.append({ writerGen: g, plotGen: plot.generation }),
       } else all {
         plot' = plot,
         workers' = workers.put(g, { phase: Halted, draft: EmptyDraft }),
         epochEventsReceived' = epochEventsReceived,
+        forgottenCursor' = forgottenCursor,
+        keptLog' = keptLog,
         mutationLog' = mutationLog,
       },
       worldSends' = worldSends,
@@ -515,15 +587,25 @@ module lenticel {
         mutationLog' = mutationLog,
       },
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       explicitRetries' = explicitRetries,
     }
   }
 
-  /// The next event upstream delivers, or redelivers after a resume.
+  /// The oldest kept event, whatever became of its session.
+  action openKeptTurn(g: int): bool = all {
+    plot.inbox.length() > 0,
+    openTurn(g, plot.inbox.head()),
+  }
+
+  /// The next event of an upstream that redelivers after a resume, straight to its turn.
+  /// `NotNextEvent` (here: disabled) while kept events wait.
   action openUpstreamTurn(g: int): bool = all {
     plot.sessionEpoch > 0,
+    plot.inbox.length() == 0,
     effectiveResumeCursor(plot) < plot.sessionStartCursor + epochEventsReceived,
     openTurn(g, { epoch: plot.sessionEpoch, cursor: effectiveResumeCursor(plot) + 1 }),
   }
@@ -556,6 +638,8 @@ module lenticel {
         mutationLog' = mutationLog,
       },
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       explicitRetries' = explicitRetries,
     }
@@ -572,6 +656,8 @@ module lenticel {
         draft: w.draft.put(k, StagedPut(valToPut)),
       }),
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       mutationLog' = mutationLog,
@@ -595,6 +681,8 @@ module lenticel {
         phase: Active({ ...a, consumed: a.consumed.union(Set(slot)) }),
       }),
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       mutationLog' = mutationLog,
@@ -619,6 +707,8 @@ module lenticel {
         phase: Active({ ...a, parked: a.parked.union(Set(slot)) }),
       }),
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       mutationLog' = mutationLog,
@@ -653,6 +743,8 @@ module lenticel {
         mutationLog' = mutationLog,
       },
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       explicitRetries' = explicitRetries,
@@ -670,6 +762,8 @@ module lenticel {
       plot' = plot,
       workers' = workers.put(g, { phase: Halted, draft: EmptyDraft }),
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       mutationLog' = mutationLog,
@@ -704,6 +798,8 @@ module lenticel {
         mutationLog' = mutationLog,
       },
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       explicitRetries' = explicitRetries,
@@ -722,6 +818,8 @@ module lenticel {
       plot' = plot,
       workers' = workers.put(g, { phase: Halted, draft: EmptyDraft }),
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       mutationLog' = mutationLog,
@@ -754,6 +852,8 @@ module lenticel {
         explicitRetries' = explicitRetries,
       },
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
     }
@@ -775,6 +875,8 @@ module lenticel {
         }),
       }),
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends.append({ gen: g, request: requestOf(ic.active.event, ic.slot) }),
       commitLog' = commitLog,
       mutationLog' = mutationLog,
@@ -807,6 +909,8 @@ module lenticel {
         mutationLog' = mutationLog,
       },
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       commitLog' = commitLog,
       explicitRetries' = explicitRetries,
@@ -841,6 +945,8 @@ module lenticel {
         mutationLog' = mutationLog,
       },
       epochEventsReceived' = epochEventsReceived,
+      forgottenCursor' = forgottenCursor,
+      keptLog' = keptLog,
       worldSends' = worldSends,
       explicitRetries' = explicitRetries,
     }
@@ -856,6 +962,9 @@ module lenticel {
     nondet startCur = SessionStarts.oneOf()
     any {
       receiveUpstreamEvent,
+      keepUpstreamEvent(g),
+      acknowledgeUpstream,
+      openKeptTurn(g),
       beginClaim,
       finishClaim(g),
       crashWorker(g),
@@ -946,6 +1055,23 @@ module lenticel {
       }
     })
 
+  /// Upstream is never asked for an event that it forgot, which would end the session.
+  // @invariant
+  val nothingForgottenIsNeeded: bool =
+    (plot.sessionEpoch > 0) implies forgottenCursor <= effectiveResumeCursor(plot)
+
+  /// Every kept event waits, or its turn ended, also after a crash or the end of its session.
+  /// None does both, and those that wait are in the order of their arrival.
+  // @invariant
+  val keptEventsAreHandled: bool = and {
+    0.to(keptLog.length() - 1).forall(i => {
+      val e = keptLog.nth(i)
+      val hasEnded = commitLog.select(c => c.event == e).length() == 1
+      hasEnded != isKept(plot, e)
+    }),
+    keptLog.select(e => isKept(plot, e)) == plot.inbox,
+  }
+
   /// Committed turns leave no residual entries in `plot.effects`.
   // @invariant
   val cleanJournalAfterCommit: bool =
@@ -962,6 +1088,8 @@ module lenticel {
     noSilentDuplicateEffects,
     journalBelongsToOpenEvent,
     noSkippedUpstreamEvents,
+    nothingForgottenIsNeeded,
+    keptEventsAreHandled,
     cleanJournalAfterCommit,
   }
 }

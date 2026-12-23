@@ -23,6 +23,8 @@ const LIMIT: Duration = Duration::from_secs(60);
 #[derive(Debug, Default)]
 struct State {
     log: Vec<String>,
+    /// How many of the events it sent again after a `Resume`, which it does only once.
+    forgotten: usize,
     identifies: u32,
     received: Vec<String>,
 }
@@ -88,6 +90,8 @@ impl Discord {
         } else if frame.starts_with(r#"{"op":6"#) {
             let seen = frame.rsplit_once(r#""seq":"#).expect("seq").1;
             let seen: usize = seen.trim_end_matches('}').parse().expect("number");
+            assert!(seen >= state.forgotten, "Discord ends the session: {frame}");
+            state.forgotten = state.log.len();
             state.log.iter().skip(seen).cloned().collect()
         } else {
             Vec::new()

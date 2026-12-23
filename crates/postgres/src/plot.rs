@@ -4,9 +4,9 @@ use std::fmt;
 use std::net::TcpListener;
 
 use lenticel_core::{
-    CursorAdvance, EffectRecord, EffectSlot, FencedCommand, FencedReply, Generation, InputPos,
-    IntentOutcome, OpenedTurn, PlotError, PlotSnapshot, PlotState, PlotStore, RecordedOutcome,
-    SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
+    Arrival, CursorAdvance, EffectRecord, EffectSlot, FencedCommand, FencedReply, Generation,
+    InputPos, IntentOutcome, OpenedTurn, PlotError, PlotSnapshot, PlotState, PlotStore, Reception,
+    RecordedOutcome, SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use lenticel_tls::public_authorities;
 use postgres::Config;
@@ -199,6 +199,16 @@ impl PlotStore for PostgresPlot {
         })
     }
 
+    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError> {
+        self.change(generation, |state| {
+            let change = match state.receive(generation, arrival)? {
+                Reception::New => Change::arrival(arrival)?,
+                Reception::Known | _ => Change::Unchanged,
+            };
+            Ok(((), change))
+        })
+    }
+
     fn advance_level0_cursor(
         &mut self,
         generation: Generation,
@@ -260,8 +270,9 @@ impl PlotStore for PostgresPlot {
             return Err(no_key_value_data());
         }
         self.change(commit.generation(), |state| {
+            let before = waiting(state);
             state.commit_turn(commit)?;
-            Ok(((), Change::moved(state, Journal::Prune)?))
+            Ok(((), Change::ended(state, before)?))
         })
     }
 
@@ -273,8 +284,9 @@ impl PlotStore for PostgresPlot {
         origin: TurnOrigin<'_>,
     ) -> Result<(), PlotError> {
         self.change(generation, |state| {
+            let before = waiting(state);
             state.skip_poison_turn(generation, turn, advance, origin)?;
-            Ok(((), Change::moved(state, Journal::Prune)?))
+            Ok(((), Change::ended(state, before)?))
         })
     }
 
@@ -291,6 +303,11 @@ impl PlotStore for PostgresPlot {
             FencedCommand::Write(_) | FencedCommand::AddI64 { .. } | _ => Err(no_key_value_data()),
         }
     }
+}
+
+/// Cursors of the events in the inbox, oldest first.
+fn waiting(state: &PlotState) -> Vec<UpstreamCursor> {
+    state.inbox().map(|event| event.cursor().clone()).collect()
 }
 
 fn not_owned() -> PlotError {

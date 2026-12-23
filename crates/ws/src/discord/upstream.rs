@@ -9,7 +9,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use lenticel_core::{SessionBootstrap, UpstreamCursor};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -25,7 +25,7 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// Longest wait for a connection, for `Hello`, and for a close to be sent.
 const PATIENCE: Duration = Duration::from_secs(20);
 /// Most notices one frame can cause.
-const NOTICES_PER_FRAME: usize = 2;
+const NOTICES_PER_FRAME: usize = 3;
 
 /// What the consumer has to do, in order.
 #[non_exhaustive]
@@ -36,13 +36,16 @@ pub enum Notice {
     Save(SessionBootstrap),
     /// Pass this frame to a container that already got the earlier bootstrap frames. Not a turn.
     Show(String),
-    /// One turn: `text` is the frame as received.
+    /// Keep this event before anything else, and say so; see [`Upstream::run`]. It becomes one
+    /// turn: `text` is the frame as received.
     Deliver {
         /// Position to commit with the turn.
         cursor: UpstreamCursor,
         /// Frame for the container.
         text: String,
     },
+    /// Keep that the session has moved to this position, and say so. Not a turn.
+    Pass(UpstreamCursor),
     /// Discord has sent everything that was missed.
     CaughtUp,
 }
@@ -97,6 +100,11 @@ impl Upstream {
 
     /// Runs until Discord refuses the bot or the consumer goes away.
     ///
+    /// The consumer puts in `kept` the position up to which the session outlives the
+    /// runner: that of a [`Notice::Deliver`] or [`Notice::Pass`], or the first one of a
+    /// saved session. Discord is told of nothing after it, and a broken connection is
+    /// replaced only once everything received is kept.
+    ///
     /// Frames from `commands` go to Discord while a session is live. When
     /// `notices` is full, nothing more is read: Discord keeps the events, and a
     /// connection that this breaks is resumed.
@@ -104,8 +112,13 @@ impl Upstream {
         mut self,
         notices: mpsc::Sender<Notice>,
         mut commands: mpsc::Receiver<String>,
+        mut kept: watch::Receiver<Option<UpstreamCursor>>,
     ) -> Stopped {
         loop {
+            tokio::select! {
+                () = self.all_kept(&mut kept) => {}
+                () = notices.closed() => return Stopped::ConsumerGone,
+            }
             let purpose = match self.link.target() {
                 Target::Fresh => Purpose::Identify,
                 Target::Resume(_) => Purpose::Resume,
@@ -116,7 +129,7 @@ impl Upstream {
                 () = sleep(wait) => {}
                 () = notices.closed() => return Stopped::ConsumerGone,
             }
-            let after = match self.connection(&notices, &mut commands).await {
+            let after = match self.connection(&notices, &mut commands, &mut kept).await {
                 Ended::Local => AfterClose::Reconnect,
                 Ended::ConsumerGone => return Stopped::ConsumerGone,
                 Ended::Remote(code) => {
@@ -130,10 +143,34 @@ impl Upstream {
         }
     }
 
+    /// Waits until everything received is kept.
+    async fn all_kept(&mut self, kept: &mut watch::Receiver<Option<UpstreamCursor>>) {
+        loop {
+            self.note_kept(kept);
+            if self.link.is_all_kept() {
+                return;
+            }
+            if kept.changed().await.is_err() {
+                // The consumer is going away.
+                return pending().await;
+            }
+        }
+    }
+
+    fn note_kept(&mut self, kept: &mut watch::Receiver<Option<UpstreamCursor>>) {
+        let cursor = kept.borrow_and_update().clone();
+        if let Some(cursor) = cursor.filter(|at| at.session_epoch() == self.session_epoch)
+            && let Err(error) = self.link.kept(&cursor)
+        {
+            tracing::error!(%error, "the consumer kept something else");
+        }
+    }
+
     async fn connection(
         &mut self,
         notices: &mpsc::Sender<Notice>,
         commands: &mut mpsc::Receiver<String>,
+        kept: &mut watch::Receiver<Option<UpstreamCursor>>,
     ) -> Ended {
         let base = match self.link.target() {
             Target::Fresh => &self.gateway_url,
@@ -152,7 +189,7 @@ impl Upstream {
             clock: Clock::until_hello(),
             stage: Stage::Opening,
         };
-        let ended = self.converse(&mut talk, commands).await;
+        let ended = self.converse(&mut talk, commands, kept).await;
         if !matches!(ended, Ended::Remote(_)) {
             talk.hang_up().await;
         }
@@ -163,6 +200,7 @@ impl Upstream {
         &mut self,
         talk: &mut Talk<'_>,
         commands: &mut mpsc::Receiver<String>,
+        kept: &mut watch::Receiver<Option<UpstreamCursor>>,
     ) -> Ended {
         loop {
             let input = tokio::select! {
@@ -171,6 +209,7 @@ impl Upstream {
                 Some(command) = next_command(talk.stage, commands) => Input::Command(command),
                 frame = next_frame(&mut talk.socket, talk.notices) => Input::Frame(frame),
             };
+            self.note_kept(kept);
             let actions = match self.react(input, talk) {
                 ControlFlow::Continue(Ok(actions)) => actions,
                 ControlFlow::Continue(Err(error)) => {
@@ -241,6 +280,7 @@ impl Upstream {
                 cursor: event.cursor(self.session_epoch),
                 text: event.text().to_owned(),
             },
+            Action::Pass(passed) => Notice::Pass(passed.cursor(self.session_epoch)),
             Action::CaughtUp => Notice::CaughtUp,
         };
         if matches!(notice, Notice::Save(_) | Notice::CaughtUp) {

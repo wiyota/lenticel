@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use lenticel_core::{
-    CursorAdvance, Draft, InputPos, PlotError, PlotSnapshot, PlotStore, TurnCommit, TurnId,
-    TurnOrigin, TurnTrigger,
+    Arrival, CursorAdvance, Draft, InputPos, PlotError, PlotSnapshot, PlotStore, TurnCommit,
+    TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use lenticel_http::{DestinationError, Destinations, EffectError, EffectPort, PortEvent};
 use lenticel_ws::discord::{
@@ -122,6 +122,27 @@ enum Draining {
     Yes,
 }
 
+/// What the program still has to be told about its session, once no turn is open.
+#[derive(Debug)]
+enum News {
+    Nothing,
+    /// More frames of the current session's start.
+    Frames(Vec<String>),
+    /// Discord opened a new session.
+    Restart,
+}
+
+impl News {
+    fn add(&mut self, frame: String) {
+        match self {
+            Self::Nothing => *self = Self::Frames(vec![frame]),
+            Self::Frames(frames) => frames.push(frame),
+            // The new session is told as a whole.
+            Self::Restart => {}
+        }
+    }
+}
+
 /// The connections of one run.
 #[derive(Debug)]
 struct Ports {
@@ -149,6 +170,7 @@ pub(crate) struct Life<'a> {
     snapshot: PlotSnapshot,
     position: InputPos,
     running: Option<Running>,
+    news: News,
     /// When the program is killed for being silent, if it owes something.
     deadline: Option<Instant>,
 }
@@ -160,6 +182,7 @@ impl<'a> Life<'a> {
             position: snapshot.input_pos(),
             snapshot,
             running: None,
+            news: News::Nothing,
             deadline: after(START),
         }
     }
@@ -182,6 +205,7 @@ impl<'a> Life<'a> {
         store: &mut impl PlotStore,
         source: &mut Source,
     ) -> Result<std::convert::Infallible, Death> {
+        source.load(&self.snapshot)?;
         let gateway = TcpListener::bind("127.0.0.1:0").await?;
         let effects = TcpListener::bind("127.0.0.1:0").await?;
         let control = Control::listen().await?;
@@ -219,8 +243,9 @@ impl<'a> Life<'a> {
         source: &mut Source,
     ) -> Result<std::convert::Infallible, Death> {
         loop {
+            self.tell_news(ports).await?;
             self.open_turn(ports, store, source).await?;
-            let may_read_notices = self.running.is_none() && source.next().is_none();
+            let may_read_notices = source.has_room();
             let input = tokio::select! {
                 () = guest.ended() => Input::Gone,
                 () = overdue(self.deadline) => Input::Overdue,
@@ -267,7 +292,7 @@ impl<'a> Life<'a> {
                 self.wait_again(ports).await
             }
             Input::Report(report) => self.report(report, ports, store, source),
-            Input::Notice(Ok(notice)) => self.notice(notice, ports, store, source).await,
+            Input::Notice(Ok(notice)) => self.notice(notice, ports, store, source),
             Input::Notice(Err(stopped)) => Err(Death::Final(stopped.into())),
         }
     }
@@ -369,7 +394,8 @@ impl<'a> Life<'a> {
         }
     }
 
-    async fn notice(
+    /// Keeps what Discord sent before Discord may forget it, also while a turn is open.
+    fn notice(
         &mut self,
         notice: Notice,
         ports: &mut Ports,
@@ -379,27 +405,64 @@ impl<'a> Life<'a> {
         match notice {
             Notice::Save(bootstrap) => {
                 store.save_session_bootstrap(self.snapshot.generation(), &bootstrap)?;
-                let change = source.saved_as(bootstrap);
-                if matches!(change, SessionChange::New) && ports.gateway.session().is_some() {
-                    return self.restart_session(ports).await;
+                let start = UpstreamCursor::new(
+                    bootstrap.session_epoch(),
+                    bootstrap.initial_cursor().to_vec(),
+                );
+                let is_new = matches!(source.saved_as(bootstrap), SessionChange::New);
+                if is_new {
+                    source.kept(start);
                 }
-                self.start_session(ports, source)
+                if is_new && ports.gateway.session().is_some() {
+                    self.news = News::Restart;
+                }
+                self.start_session(ports, source)?;
             }
             Notice::Show(frame) => {
-                if let Some(connection) = ports.gateway.session() {
+                if ports.gateway.session().is_some() {
+                    self.news.add(frame);
+                }
+            }
+            Notice::Deliver { cursor, text } => {
+                let event = Event::new(cursor.clone(), text);
+                store.receive(self.snapshot.generation(), &event.arrival())?;
+                source.kept(cursor);
+                source.queue(event);
+            }
+            Notice::Pass(cursor) => {
+                let arrival = Arrival::Passed(cursor.clone());
+                store.receive(self.snapshot.generation(), &arrival)?;
+                source.kept(cursor);
+            }
+            Notice::CaughtUp | _ => {}
+        }
+        source.settled();
+        Ok(())
+    }
+
+    /// Tells the program what changed in its session, but never in the middle of a turn.
+    async fn tell_news(&mut self, ports: &mut Ports) -> Result<(), Death> {
+        if self.running.is_some() {
+            return Ok(());
+        }
+        match std::mem::replace(&mut self.news, News::Nothing) {
+            News::Nothing => Ok(()),
+            News::Frames(frames) => {
+                let Some(connection) = ports.gateway.session() else {
+                    return Ok(());
+                };
+                for frame in frames {
                     connection.push(frame);
                 }
                 Ok(())
             }
-            Notice::Deliver { cursor, text } => {
-                source.queue(Event::new(cursor, text));
-                Ok(())
-            }
-            Notice::CaughtUp | _ => Ok(()),
+            News::Restart => self.restart_session(ports).await,
         }
     }
 
     /// Opens a turn for the next event if the program is ready for it.
+    ///
+    /// Events that failed too often are given up on the way.
     async fn open_turn(
         &mut self,
         ports: &mut Ports,
@@ -407,7 +470,19 @@ impl<'a> Life<'a> {
         source: &mut Source,
     ) -> Result<(), Death> {
         let is_ready = matches!(ports.gateway, Gateway::Live(_)) && ports.control.is_connected();
-        let (None, true, Some(event)) = (&self.running, is_ready, source.next()) else {
+        while is_ready && self.running.is_none() && source.next().is_some() {
+            self.try_next(ports, store, source).await?;
+        }
+        Ok(())
+    }
+
+    async fn try_next(
+        &mut self,
+        ports: &mut Ports,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> Result<(), Death> {
+        let Some(event) = source.next() else {
             return Ok(());
         };
         let generation = self.snapshot.generation();
@@ -445,7 +520,7 @@ impl<'a> Life<'a> {
         let origin = TurnOrigin::Upstream(event.cursor());
         store.skip_poison_turn(self.snapshot.generation(), turn, step, origin)?;
         self.position = next;
-        source.committed();
+        source.finished();
         tracing::error!(%turn, "gave up an event that failed too often");
         Ok(())
     }
@@ -523,7 +598,7 @@ impl<'a> Life<'a> {
         self.position = next;
         tracing::debug!(turn = %running.turn, requests = consumed.len(), "turn committed");
         self.deadline = None;
-        source.committed();
+        source.finished();
         Ok(())
     }
 }

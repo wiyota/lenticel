@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::effect::{EffectRecord, EffectSlot, IntentOutcome, RecordedOutcome};
 use crate::fence::{Generation, InputPos, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
+use crate::inbox::{Arrival, Inbox, ReceivedEvent, Reception};
 use crate::plot::{CursorAdvance, PlotError, PlotSnapshot, TurnCommit};
 use crate::turn::{OpenTurn, OpenedTurn, TurnTrigger};
 
@@ -20,6 +21,7 @@ pub struct PlotState {
     open_turn: Option<OpenTurn>,
     session_bootstrap: Option<SessionBootstrap>,
     upstream_cursor: Option<UpstreamCursor>,
+    inbox: Inbox,
     /// Journal of `open_turn`; empty when no turn is open.
     effects: BTreeMap<EffectSlot, EffectRecord>,
 }
@@ -30,7 +32,7 @@ impl PlotState {
     /// `effects` is the journal of the snapshot's open turn.
     #[must_use]
     pub fn claimed(snapshot: PlotSnapshot, effects: BTreeMap<EffectSlot, EffectRecord>) -> Self {
-        let (generation, input_pos, open_turn, session_bootstrap, upstream_cursor) =
+        let (generation, input_pos, open_turn, session_bootstrap, upstream_cursor, inbox) =
             snapshot.into_parts();
         Self {
             generation: Some(generation),
@@ -38,6 +40,7 @@ impl PlotState {
             open_turn,
             session_bootstrap,
             upstream_cursor,
+            inbox: inbox.into(),
             effects,
         }
     }
@@ -60,10 +63,16 @@ impl PlotState {
         self.open_turn.as_ref()
     }
 
-    /// Upstream resume cursor of the last committed turn, if any.
+    /// Upstream resume cursor: the last arrival, or the last committed turn if events are not kept.
     #[must_use]
     pub const fn upstream_cursor(&self) -> Option<&UpstreamCursor> {
         self.upstream_cursor.as_ref()
+    }
+
+    /// Received events whose turns have not ended, oldest first.
+    #[must_use]
+    pub fn inbox(&self) -> impl ExactSizeIterator<Item = &ReceivedEvent> {
+        self.inbox.iter()
     }
 
     /// Raises the generation and shows the state its owner starts from.
@@ -80,7 +89,8 @@ impl PlotState {
         self.generation = Some(next_gen);
         Ok(
             PlotSnapshot::new(next_gen, self.input_pos, self.open_turn.clone())
-                .with_session_state(self.session_bootstrap.clone(), self.upstream_cursor.clone()),
+                .with_session_state(self.session_bootstrap.clone(), self.upstream_cursor.clone())
+                .with_inbox(self.inbox.iter().cloned().collect()),
         )
     }
 
@@ -123,11 +133,59 @@ impl PlotState {
     /// Frees the position after `input_pos`, returning the dead turn that held it.
     fn discard_abandoned(&mut self, generation: Generation) -> Result<Option<OpenTurn>, PlotError> {
         if let Some(open) = &self.open_turn
-            && !open.is_abandoned(generation, self.session_bootstrap.as_ref())
+            && (self.holds_event_of(open)
+                || !open.is_abandoned(generation, self.session_bootstrap.as_ref()))
         {
             return Err(PlotError::TurnStillOpen { turn: open.turn() });
         }
         Ok(self.close_turn())
+    }
+
+    /// Whether the event of `open` waits in the inbox, so that it needs no upstream to come back.
+    fn holds_event_of(&self, open: &OpenTurn) -> bool {
+        match open.trigger() {
+            TurnTrigger::Upstream(event) => self.inbox.contains(event),
+            TurnTrigger::Internal(_) => false,
+        }
+    }
+
+    /// Checks that no event which arrived earlier waits, or that upstream can send this one.
+    fn verify_next_event(&self, event: &UpstreamCursor) -> Result<(), PlotError> {
+        match self.inbox.next() {
+            Some(next) if next == event => Ok(()),
+            Some(next) => Err(PlotError::NotNextEvent { next: next.clone() }),
+            None => self.validate_cursor_epoch(event),
+        }
+    }
+
+    /// Checks that the turn of `open` can end at `origin`.
+    fn verify_end(&self, open: &OpenTurn, origin: TurnOrigin<'_>) -> Result<(), PlotError> {
+        let ends_here = match origin {
+            TurnOrigin::Upstream(cursor) if self.holds_event_of(open) => {
+                self.inbox.contains(cursor)
+            }
+            TurnOrigin::Upstream(_) | TurnOrigin::Internal => true,
+        };
+        if !ends_here || !open.trigger().matches_origin(origin) {
+            return Err(PlotError::TurnNotOpen { turn: open.turn() });
+        }
+        match origin {
+            TurnOrigin::Upstream(cursor) if !self.holds_event_of(open) => {
+                self.validate_cursor_epoch(cursor)
+            }
+            TurnOrigin::Upstream(_) | TurnOrigin::Internal => Ok(()),
+        }
+    }
+
+    /// Leaves the event of a turn that ended behind.
+    fn finish_event(&mut self, origin: TurnOrigin<'_>) {
+        if let TurnOrigin::Upstream(cursor) = origin {
+            if self.inbox.contains(cursor) {
+                self.inbox.finish(cursor);
+            } else if self.inbox.next().is_none() {
+                self.upstream_cursor = Some(cursor.clone());
+            }
+        }
     }
 
     fn close_turn(&mut self) -> Option<OpenTurn> {
@@ -152,8 +210,8 @@ impl PlotState {
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::PositionMismatch`],
-    /// [`PlotError::SessionEpochViolation`], [`PlotError::TurnStillOpen`] or
-    /// [`PlotError::GenerationOverflow`].
+    /// [`PlotError::SessionEpochViolation`], [`PlotError::NotNextEvent`],
+    /// [`PlotError::TurnStillOpen`] or [`PlotError::GenerationOverflow`].
     pub fn open_turn(
         &mut self,
         generation: Generation,
@@ -162,7 +220,7 @@ impl PlotState {
     ) -> Result<OpenedTurn, PlotError> {
         self.verify_position(generation, expected_pos)?;
         if let TurnTrigger::Upstream(event) = &trigger {
-            self.validate_cursor_epoch(event)?;
+            self.verify_next_event(event)?;
         }
         let turn = TurnId::after(expected_pos).map_err(|_| PlotError::GenerationOverflow)?;
         let same_event = self
@@ -217,6 +275,7 @@ impl PlotState {
         }
         if let Some(open) = &self.open_turn
             && open.opened_by() == generation
+            && !self.holds_event_of(open)
             && let TurnTrigger::Upstream(event) = open.trigger()
             && event.session_epoch() != bootstrap.session_epoch()
         {
@@ -226,12 +285,37 @@ impl PlotState {
         Ok(())
     }
 
+    /// Keeps what upstream sent; see [`PlotStore::receive`](crate::PlotStore::receive).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlotError::StaleGeneration`] or [`PlotError::SessionEpochViolation`].
+    pub fn receive(
+        &mut self,
+        generation: Generation,
+        arrival: &Arrival,
+    ) -> Result<Reception, PlotError> {
+        self.verify_owner(generation)?;
+        self.validate_cursor_epoch(arrival.cursor())?;
+        if self.upstream_cursor.as_ref() == Some(arrival.cursor())
+            || self.inbox.contains(arrival.cursor())
+        {
+            return Ok(Reception::Known);
+        }
+        if let Arrival::Event(event) = arrival {
+            self.inbox.push(event.clone());
+        }
+        self.upstream_cursor = Some(arrival.cursor().clone());
+        Ok(Reception::New)
+    }
+
     /// Moves the cursor without a turn; see [`PlotStore::advance_level0_cursor`](crate::PlotStore::advance_level0_cursor).
     ///
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::PositionMismatch`],
-    /// [`PlotError::SessionEpochViolation`] or [`PlotError::TurnStillOpen`].
+    /// [`PlotError::SessionEpochViolation`], [`PlotError::NotNextEvent`] or
+    /// [`PlotError::TurnStillOpen`].
     pub fn advance_level0_cursor(
         &mut self,
         generation: Generation,
@@ -240,6 +324,9 @@ impl PlotState {
     ) -> Result<(), PlotError> {
         self.verify_position(generation, advance.expected_pos())?;
         self.validate_cursor_epoch(cursor)?;
+        if let Some(next) = self.inbox.next() {
+            return Err(PlotError::NotNextEvent { next: next.clone() });
+        }
         let _abandoned = self.discard_abandoned(generation)?;
         self.upstream_cursor = Some(cursor.clone());
         self.input_pos = advance.next_pos();
@@ -317,14 +404,7 @@ impl PlotState {
     pub fn commit_turn(&mut self, commit: &TurnCommit<'_>) -> Result<(), PlotError> {
         self.verify_position(commit.generation(), commit.expected_pos())?;
         let open = self.verify_opened(commit.generation(), commit.turn())?;
-        if !open.trigger().matches_origin(commit.origin()) {
-            return Err(PlotError::TurnNotOpen {
-                turn: commit.turn(),
-            });
-        }
-        if let TurnOrigin::Upstream(cursor) = commit.origin() {
-            self.validate_cursor_epoch(cursor)?;
-        }
+        self.verify_end(open, commit.origin())?;
         if let Some(unconsumed) = self.effects.keys().find(|slot| {
             let probe = (slot.key().clone(), slot.occurrence());
             !commit.consumed().contains(&probe)
@@ -333,12 +413,7 @@ impl PlotState {
                 slot: unconsumed.clone(),
             });
         }
-        match commit.origin() {
-            TurnOrigin::Upstream(cursor) => {
-                self.upstream_cursor = Some(cursor.clone());
-            }
-            TurnOrigin::Internal => {}
-        }
+        self.finish_event(commit.origin());
         self.input_pos = commit.next_pos();
         let _committed = self.close_turn();
         Ok(())
@@ -358,17 +433,13 @@ impl PlotState {
         origin: TurnOrigin<'_>,
     ) -> Result<(), PlotError> {
         self.verify_position(generation, advance.expected_pos())?;
-        if !self
+        let open = self
             .open_turn
             .as_ref()
-            .is_some_and(|open| open.turn() == turn && open.trigger().matches_origin(origin))
-        {
-            return Err(PlotError::TurnNotOpen { turn });
-        }
-        if let TurnOrigin::Upstream(cursor) = origin {
-            self.validate_cursor_epoch(cursor)?;
-            self.upstream_cursor = Some(cursor.clone());
-        }
+            .filter(|open| open.turn() == turn)
+            .ok_or(PlotError::TurnNotOpen { turn })?;
+        self.verify_end(open, origin)?;
+        self.finish_event(origin);
         self.input_pos = advance.next_pos();
         let _skipped = self.close_turn();
         Ok(())

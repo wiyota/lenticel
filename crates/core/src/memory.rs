@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use crate::draft::{DraftArithError, KeyExpiry, WriteOp, WriteOpRef, parse_decimal_i64};
 use crate::effect::{EffectSlot, IntentOutcome, RecordedOutcome};
 use crate::fence::{Generation, InputPos, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
+use crate::inbox::Arrival;
 use crate::plot::{
     CursorAdvance, FencedCommand, FencedReply, PlotError, PlotSnapshot, PlotStore, TurnCommit,
 };
@@ -99,6 +100,11 @@ impl PlotStore for MemoryPlot {
         bootstrap: &SessionBootstrap,
     ) -> Result<(), PlotError> {
         self.state.save_session_bootstrap(generation, bootstrap)
+    }
+
+    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError> {
+        let _reception = self.state.receive(generation, arrival)?;
+        Ok(())
     }
 
     fn advance_level0_cursor(
@@ -215,6 +221,7 @@ mod tests {
         EffectKey, EffectOccurrence, FailureKind, RecordedResponse, ReplayDecision,
         decide_turn_replay,
     };
+    use crate::inbox::ReceivedEvent;
     use crate::turn::OpenTurn;
 
     fn sample_key(path: &str, tag: u8) -> EffectKey {
@@ -541,6 +548,50 @@ mod tests {
             .expect("commit");
         plot.save_session_bootstrap(g, &session(2, b"0"))
             .expect("epoch 2 after the commit");
+    }
+
+    #[test]
+    fn a_received_event_outlives_its_runner_and_its_session() {
+        let event = |at: &[u8]| Arrival::Event(ReceivedEvent::new(seq(1, at), at.to_vec()));
+        let mut plot = MemoryPlot::new();
+        let g = plot.claim().expect("claim").generation();
+        plot.save_session_bootstrap(g, &session(1, b"100"))
+            .expect("epoch 1");
+        for arrival in [
+            event(b"101"),
+            event(b"101"),
+            event(b"102"),
+            Arrival::Passed(seq(1, b"103")),
+        ] {
+            plot.receive(g, &arrival).expect("receive");
+        }
+        let point = plot.claim().expect("claim");
+        let resume = point.effective_resume_point().expect("session");
+        assert_eq!(resume.cursor(), b"103", "upstream forgot what is before");
+        assert_eq!(point.inbox().len(), 2, "one event came twice");
+
+        let first = TurnTrigger::Upstream(seq(1, b"101"));
+        let heir = die_after_one_request(&mut plot, first.clone());
+        plot.save_session_bootstrap(heir, &session(2, b"0"))
+            .expect("a new session need not wait");
+        for trigger in [timer(1), TurnTrigger::Upstream(seq(1, b"102"))] {
+            let refused = plot.open_turn(heir, InputPos::ZERO, trigger);
+            assert!(refused.is_err(), "the first event is next: {refused:?}");
+        }
+        let opened = plot.open_turn(heir, InputPos::ZERO, first).expect("open");
+        assert_eq!(opened.prior_effects().len(), 1, "its journal is intact");
+        let consumed = opened.prior_effects().keys().cloned().collect();
+        let (draft, cursor) = (Draft::new(), seq(1, b"101"));
+        let origin = TurnOrigin::Upstream(&cursor);
+        let commit = TurnCommit::new(heir, opened.turn(), advance(0, 1), origin, &draft);
+        plot.commit_turn(&commit.with_consumed(&consumed))
+            .expect("commit");
+
+        let after = plot.claim().expect("claim");
+        let left: Vec<_> = after.inbox().iter().map(ReceivedEvent::payload).collect();
+        assert_eq!(left, [b"102"], "only the handled event is gone");
+        let fresh = after.effective_resume_point().expect("session");
+        assert_eq!(fresh.cursor(), b"0", "the new session starts at its start");
     }
 
     #[test]

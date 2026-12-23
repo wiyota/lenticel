@@ -55,6 +55,15 @@ pub(crate) enum Journal {
     Prune,
 }
 
+/// What is left in the inbox after a movement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    /// The newest row has the resume cursor.
+    Events,
+    /// The row of the Plot has the resume cursor, so rows without an event can go.
+    Nothing,
+}
+
 /// New position, open turn and cursor of a Plot, encoded.
 #[derive(Debug)]
 pub(crate) struct Movement {
@@ -62,6 +71,9 @@ pub(crate) struct Movement {
     open_turn: Option<Vec<u8>>,
     upstream_cursor: Option<Vec<u8>>,
     journal: Journal,
+    waiting: Waiting,
+    /// Cursors of the events that leave the inbox.
+    finished: Vec<Vec<u8>>,
 }
 
 impl Movement {
@@ -70,13 +82,22 @@ impl Movement {
         open_turn: Option<Vec<u8>>,
         upstream_cursor: Option<Vec<u8>>,
         journal: Journal,
+        waiting: Waiting,
     ) -> Self {
         Self {
             input_pos,
             open_turn,
             upstream_cursor,
             journal,
+            waiting,
+            finished: Vec::new(),
         }
+    }
+
+    /// Takes the events at `cursors` out of the inbox too.
+    pub(crate) fn finishing(mut self, cursors: Vec<Vec<u8>>) -> Self {
+        self.finished = cursors;
+        self
     }
 
     /// Whether no turn is open after it.
@@ -101,6 +122,11 @@ impl Plot {
             Journal::Keep => "false",
             Journal::Prune => "true",
         };
+        let clear = match to.waiting {
+            Waiting::Events => "false",
+            Waiting::Nothing => "event IS NULL",
+        };
+        let finished: Vec<String> = to.finished.iter().map(|at| bytes(Some(at))).collect();
         format!(
             "WITH fenced AS (
                 UPDATE lenticel.plots
@@ -109,12 +135,16 @@ impl Plot {
                 WHERE {} RETURNING name
             ), pruned AS (
                 DELETE FROM lenticel.effects USING fenced WHERE plot = fenced.name AND {prune}
+            ), finished AS (
+                DELETE FROM lenticel.inbox USING fenced
+                WHERE plot = fenced.name AND ({clear} OR cursor = ANY(ARRAY[{}]::bytea[]))
             )
             SELECT 1 / count(*) FROM fenced",
             to.input_pos,
             bytes(to.open_turn.as_deref()),
             bytes(to.upstream_cursor.as_deref()),
             self.owned_by(generation),
+            finished.join(", "),
         )
     }
 

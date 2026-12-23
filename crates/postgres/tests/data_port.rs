@@ -14,8 +14,9 @@ use std::thread;
 use std::time::Duration;
 
 use lenticel_core::{
-    CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, Generation, InputPos, PlotError,
-    PlotStore as _, TurnCommit, TurnId, TurnOrigin, TurnTrigger,
+    Arrival, CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, Generation, InputPos,
+    PlotError, PlotStore as _, ReceivedEvent, TurnCommit, TurnId, TurnOrigin, TurnTrigger,
+    UpstreamCursor,
 };
 use lenticel_postgres::PostgresPlot;
 use postgres::{Client, Config, NoTls, SimpleQueryMessage};
@@ -159,6 +160,37 @@ fn a_turn_becomes_visible_with_its_position() {
         seen(&["1=a", "2=between turns"], 1),
         "outside a turn a write is final at once"
     );
+}
+
+#[test]
+fn events_that_arrive_do_not_disturb_the_transaction_of_a_turn() {
+    let mut bench = Bench::new();
+    let event = |at: u8| {
+        let cursor = UpstreamCursor::new(1, vec![at]);
+        Arrival::Event(ReceivedEvent::new(cursor, vec![at]))
+    };
+    let mut program = bench.connect();
+    bench
+        .plot
+        .receive(bench.generation, &event(1))
+        .expect("receive");
+    bench.open();
+    program
+        .batch_execute(
+            "SET default_transaction_isolation = 'repeatable read';
+            BEGIN ISOLATION LEVEL REPEATABLE READ;
+            INSERT INTO notes VALUES (1, 'a')",
+        )
+        .expect("a snapshot from before the next event");
+    bench
+        .plot
+        .receive(bench.generation, &event(2))
+        .expect("receive during the turn");
+    program.batch_execute("COMMIT").expect("commit");
+    bench.commit();
+    assert_eq!(bench.outside(), seen(&["1=a"], 1), "the turn counts");
+    let inbox = bench.plot.claim().expect("claim").inbox().len();
+    assert_eq!(inbox, 2, "a turn of a timer leaves the events");
 }
 
 #[test]

@@ -67,13 +67,14 @@ The core state machine is implemented in [`crates/core`](crates/core/src/lib.rs)
 
 ### 2.1 Plot State
 
-A Plot holds seven logical components updated within a single unsplittable storage group:
+A Plot holds eight logical components updated within a single unsplittable storage group:
 
 - `generation: Option<Generation>` — monotonic `NonZeroU64` fencing token raised by 1 on **every** takeover and **every** container start (`PlotStore::claim`).
 - `input_pos: InputPos` — monotonic `u64` logical cursor naming the last committed inbound event delivered by Lenticel.
 - `open_turn: Option<OpenTurn>` — the event that holds position `input_pos + 1` until it commits, is skipped, or is abandoned: its `TurnId`, its `TurnTrigger` (`Upstream(event cursor)` or `Internal(unique firing id)`), the generation that last delivered it, and the number of delivery attempts. Written by `PlotStore::open_turn` before delivery, so the count survives runner crashes. A `TurnId` is only a position; the trigger is what ties `effects` and the attempt count to one event.
 - `session_bootstrap: Option<SessionBootstrap>` — durable upstream session identity, epoch-open starting cursor (`initial_cursor`), and bootstrap cache frames (`session_epoch`, `upstream_session_id`, `initial_cursor`, `bootstrap_frame_bundle` or `oleaph-objects` blob pointer). Written when a session opens or bootstrap metadata changes via `PlotStore::save_session_bootstrap`. Within the same `session_epoch`, `initial_cursor` is immutable (`SessionEpochViolation`), so `save_session_bootstrap` can never advance the resume point past queued uncommitted events, and per-turn commits never rewrite bootstrap frames through Raft.
-- `upstream_cursor: Option<UpstreamCursor>` — upstream resume token/sequence (`session_epoch`, `cursor`) of the **last committed turn** (or last delivered Level-0 checkpoint via `PlotStore::advance_level0_cursor`).
+- `upstream_cursor: Option<UpstreamCursor>` — upstream resume token/sequence (`session_epoch`, `cursor`) of the **last arrival** that `PlotStore::receive` kept. For an upstream whose events are not kept, that of the last committed turn (or the last delivered Level-0 checkpoint via `PlotStore::advance_level0_cursor`).
+- `inbox: List<ReceivedEvent>` — events that arrived and whose turns have not ended, with their payloads, oldest first. `PlotStore::receive` appends one, and the end of its turn removes it.
 - `effects: Map<EffectSlot, EffectRecord>` — journal of outbound requests of `open_turn` (empty when no turn is open), addressed by `EffectSlot = (TurnId, EffectKey, EffectOccurrence)` and holding either `InFlight` or `Completed { outcome: RecordedOutcome }`.
 - `data: Map<Bytes, (Bytes, KeyExpiry)>` — committed application records (with `KeyExpiry`: `Persistent`, `PreserveExisting`, `AfterMs`, `AtUnixMs`) scoped to this Worker.
 
@@ -84,19 +85,32 @@ When a runner fails over—including before the first turn of a new or reset ses
 1. If `upstream_cursor` exists **and** `upstream_cursor.session_epoch == session_bootstrap.session_epoch`, resume from `upstream_cursor.cursor`.
 2. Otherwise (`upstream_cursor` is absent, or still holds an older `session_epoch` after a session reset), resume from `session_bootstrap.initial_cursor` (the upstream position recorded when `session_epoch` opened).
 
-If upstream accepts `RESUME`, it replays every event after that point (including events the dead runner had queued in memory) and Lenticel numbers them from `input_pos + 1`. If upstream rejects `RESUME` (e.g., Discord `Invalid Session` after a prolonged outage), Lenticel increments `session_epoch` with the new session's starting cursor, persists `SessionBootstrap`, emits an explicit `SessionGap { old_epoch, new_epoch, at_input_pos }` audit event/metric, warms the container, and continues numbering delivered turns from `input_pos + 1`.
+If upstream accepts `RESUME`, it replays every event after that point (including events the dead runner had received but not kept) and Lenticel numbers them from `input_pos + 1`. If upstream rejects `RESUME` (e.g., Discord `Invalid Session` after a prolonged outage), Lenticel increments `session_epoch` with the new session's starting cursor, persists `SessionBootstrap`, emits an explicit `SessionGap { old_epoch, new_epoch, at_input_pos }` audit event/metric, warms the container, and continues numbering delivered turns from `input_pos + 1`.
 
-A new epoch is saved **between** turns. While the current generation is running an upstream turn, `save_session_bootstrap` refuses a new `session_epoch` (`TurnStillOpen`), because that turn could no longer commit and its event would not return. The runner lets the turn finish first; if it cannot finish, the runner kills the container and claims again, and the interrupted turn is then abandoned with its epoch.
+#### Keeping Events Before Upstream Forgets Them (`receive`)
+
+An upstream need not hold an event until its turn commits. Discord does not (measured on 2026-12-23 with [`trials/discord/resume.mjs`](trials/discord/resume.mjs)): it forgets every event up to the sequence number of a heartbeat, and it sends what was missed only **once**: after a `Resume` it forgets what it sent in answer. A `Resume` from before that ends the session, and with it all events that no runner has read yet. So:
+
+- The runner calls `PlotStore::receive` for every numbered frame as it arrives, also while a turn is open. A frame that is no event for the container only moves the cursor (`Arrival::Passed`).
+- Heartbeats name the last sequence number that is kept, and a broken connection is resumed only once everything received is kept.
+- Upstream turns are opened from the inbox in the order of arrival (`NotNextEvent` otherwise). They no longer depend on the session: a new `session_epoch` may be saved while kept events of an older one wait or run.
+- At most 256 events wait; beyond that the runner stops reading, and Discord keeps them.
+
+One gap remains and cannot be closed from this side: a runner that dies between sending `Resume` and keeping what comes back loses the session. That takes one round trip, not the length of a turn.
+
+An upstream that does hold its events until they are acknowledged can skip `receive` and go straight to `open_turn`. For its events, the rules about redelivery below apply.
+
+For events that are not kept, a new epoch is saved **between** turns. While the current generation is running such a turn, `save_session_bootstrap` refuses a new `session_epoch` (`TurnStillOpen`), because that turn could no longer commit and its event would not return. The runner lets the turn finish first; if it cannot finish, the runner kills the container and claims again, and the interrupted turn is then abandoned with its epoch.
 
 ### 2.2 Turn Lifecycle
 
 1. **Two-Step Fence-First Claim (`g -> g + 1`):** Every time a node claims a Worker—or respawns a crashed/failed container locally—it calls `PlotStore::claim()`:
    - **Step 1 (Fence):** Atomically increment `plot.generation` by 1 to obtain `g`. The moment this write applies, every older container `< g` is permanently fenced out.
-   - **Step 2 (Quiescent Read):** Read `(stored_gen, input_pos, open_turn, session_bootstrap, upstream_cursor)` and verify `stored_gen == g` (failing with `StaleGeneration` if superseded).
+   - **Step 2 (Quiescent Read):** Read `(stored_gen, input_pos, open_turn, session_bootstrap, upstream_cursor, inbox)` and verify `stored_gen == g` (failing with `StaleGeneration` if superseded).
 2. **Turn Open, Turn Identity & Durable Poison-Turn Quarantine (One Turn at a Time in v1):** After warming the fresh container with `session_bootstrap`, and **before** delivering an event, the runner calls `PlotStore::open_turn(g, input_pos, trigger)`. What happens depends on the turn already stored at that position:
    - **None, or the same trigger:** the attempt count goes up by 1 (from 0 if none was stored), and `OpenedTurn::prior_effects()` returns the journal left by earlier attempts of that same event. This is the only source of `prior_effects`.
-   - **A different trigger, and the stored turn is abandoned (`OpenTurn::is_abandoned`):** its container is gone (older generation) and nothing will deliver its event again, because it was an internal trigger or belongs to an earlier `session_epoch`. Its journal and count are discarded in the same write, the new turn starts at attempt 1, and `OpenedTurn::abandoned()` names the lost turn so the runner emits a `TurnAbandoned` audit event.
-   - **A different trigger, and the stored turn can still come back:** refused with `TurnStillOpen`. Upstream will redeliver that event, and dropping its journal would send its requests twice. The runner holds the new trigger (typically a timer that fires during recovery) until the redelivered event has finished.
+   - **A different trigger, and the stored turn is abandoned (`OpenTurn::is_abandoned`):** its container is gone (older generation) and nothing will deliver its event again, because it was an internal trigger, or is not in the inbox and belongs to an earlier `session_epoch`. Its journal and count are discarded in the same write, the new turn starts at attempt 1, and `OpenedTurn::abandoned()` names the lost turn so the runner emits a `TurnAbandoned` audit event.
+   - **A different trigger, and the stored turn can still come back:** refused with `TurnStillOpen`. That event waits in the inbox, or upstream will redeliver it, and dropping its journal would send its requests twice. The runner holds the new trigger (typically a timer that fires during recovery) until the redelivered event has finished.
 
    If `OpenedTurn::attempts() > max_turn_attempts`, the event is **not** delivered: Lenticel gives the event up: `PlotStore::skip_poison_turn` closes the turn and prunes its journal, an error is logged, and the next event follows. With `FailedEvent::Stop` it quarantines the Worker instead, and an operator decides. The same operator action resolves a `TurnStillOpen` whose event upstream never redelivers. Otherwise the runner opens an empty `Draft` and sets `consumed = ∅`.
 
@@ -110,11 +124,11 @@ A new epoch is saved **between** turns. While the current generation is running 
      - **Absent from `prior_effects` while unconsumed entries remain (`ReplayDecision::HoldUntilPriorConsumed`):** In `Promise.all([A, B])` where Run 1 recorded `A` and crashed before recording `B`, `B` may arrive at the Effect port before `A` on Run 2. Rather than falsely declaring divergence, the Effect port **holds (parks) `B`** until `A` arrives and consumes its record, then re-evaluates and releases `B` as `SendNew`. `MismatchPolicy` (`Halt` or `Escalate`) fires **only** if the turn attempts to finish or the hold timer (`DiscordWorker::hold_timeout`, 30 s without another request) expires while prior records remain unconsumed.
      - **Absent from `prior_effects` and all `prior_effects` consumed (`ReplayDecision::SendNew`):** Call `PlotStore::record_intent(g, slot)` (refused with `TurnNotOpen` unless `g` opened the turn) and transmit **only** on `IntentOutcome::RecordedNew`. Once the full response (after stream EOF) or handled transport error is ready for the guest, persist it via `PlotStore::record_outcome(g, &slot, outcome)` and mark `(key, occ)` consumed.
 5. **Exact-Position Atomic Turn Commit (`TurnCommit` with Mandatory `TurnOrigin`):**
-   `TurnCommit::new` requires an explicit `TurnOrigin` (`TurnOrigin::Upstream(&cursor)` for session events, carrying the cursor of the last event in the turn, or `TurnOrigin::Internal` for local timers/webhooks) so callers cannot accidentally omit the upstream cursor and re-deliver a committed event on resume. `PlotStore::commit_turn(&commit)` atomically verifies `plot.generation == g`, `plot.input_pos == commit.expected_pos()`, that `g` itself opened `turn` for the same kind of trigger (`TurnNotOpen`), matching `session_epoch`, and full consumption of every recorded effect for `turn` (`PlotError::UnconsumedEffect`), then applies `draft` (resolving `KeyExpiry::PreserveExisting`), advances `input_pos` to `next_pos`, closes `open_turn`, updates `upstream_cursor` when `TurnOrigin::Upstream`, and prunes `turn`'s effect records in **one** Plot write.
+   `TurnCommit::new` requires an explicit `TurnOrigin` (`TurnOrigin::Upstream(&cursor)` for session events, carrying the cursor of the last event in the turn, or `TurnOrigin::Internal` for local timers/webhooks) so callers cannot accidentally omit the upstream cursor and re-deliver a committed event on resume. `PlotStore::commit_turn(&commit)` atomically verifies `plot.generation == g`, `plot.input_pos == commit.expected_pos()`, that `g` itself opened `turn` for the same kind of trigger (`TurnNotOpen`), matching `session_epoch`, and full consumption of every recorded effect for `turn` (`PlotError::UnconsumedEffect`), then applies `draft` (resolving `KeyExpiry::PreserveExisting`), advances `input_pos` to `next_pos`, closes `open_turn`, removes the turn's event from the inbox (or updates `upstream_cursor` if it was not kept), and prunes `turn`'s effect records in **one** Plot write.
 
 ### 2.3 Key Safety Argument and Checked Invariants
 
-Because `claim()` fences *before* reading, every container start claims a new `Generation`, `record_intent` gates transmission on `IntentOutcome::RecordedNew`, `prepare_ambiguous_retry` fences retries, and `SessionBootstrap::initial_cursor` + `TurnOrigin::Upstream` govern upstream resume positions, [`specs/lenticel.qnt`](specs/lenticel.qnt) checks seven invariants across deterministic scenarios ([`specs/lenticel_test.qnt`](specs/lenticel_test.qnt)) and randomized simulation (`quint run --invariant safety`, 2,000+ traces per gate run):
+Because `claim()` fences *before* reading, every container start claims a new `Generation`, `record_intent` gates transmission on `IntentOutcome::RecordedNew`, `prepare_ambiguous_retry` fences retries, and `SessionBootstrap::initial_cursor` + `TurnOrigin::Upstream` govern upstream resume positions, [`specs/lenticel.qnt`](specs/lenticel.qnt) checks nine invariants across deterministic scenarios ([`specs/lenticel_test.qnt`](specs/lenticel_test.qnt)) and randomized simulation (`quint run --invariant safety`, 2,000+ traces per gate run):
 
 1. **`oneAuthority`:** Every accepted Plot mutation (`claim`, `data`, `open_turn`, `session_bootstrap`, `upstream_cursor`, `effects`, `commit_turn`, `skip_poison_turn`) comes from the active `plot.generation` in monotonically non-decreasing generation order.
 2. **`contiguousAtMostOnceTurns`:** Turns commit at most once in contiguous order `1..input_pos` with no duplicates or gaps.
@@ -123,6 +137,8 @@ Because `claim()` fences *before* reading, every container start claims a new `G
 5. **`cleanJournalAfterCommit`:** Committed turns leave zero residual entries in `effects`, and no turn with unconsumed recorded effects can commit.
 6. **`journalBelongsToOpenEvent`:** Every entry in `effects` was written for the event that holds `open_turn`; no event ever sees another one's journal.
 7. **`noSkippedUpstreamEvents`:** Upstream events of one `session_epoch` commit or are skipped in order, with no gap.
+8. **`nothingForgottenIsNeeded`:** No runner has to ask upstream for an event that upstream was told it may forget.
+9. **`keptEventsAreHandled`:** Every event that `receive` kept either waits in the inbox or has ended its turn exactly once, whatever happened to its runner and its session.
 
 ---
 

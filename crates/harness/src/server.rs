@@ -56,6 +56,10 @@ fn answer(stream: &UnixStream, plot: &Mutex<MemoryPlot>, request: Request) -> io
         } => reply(stream, plot, |store| {
             store.save_session_bootstrap(generation, &bootstrap)
         }),
+        Request::Receive {
+            generation,
+            arrival,
+        } => reply(stream, plot, |store| store.receive(generation, &arrival)),
         Request::AdvanceLevel0Cursor {
             generation,
             advance,
