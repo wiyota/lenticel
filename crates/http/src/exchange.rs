@@ -67,9 +67,39 @@ fn unusable(error: impl fmt::Display) -> DestinationError {
     DestinationError(error.to_string())
 }
 
-/// The one service behind an [`crate::EffectPort`].
+/// The services behind an [`crate::EffectPort`], by the host that the container asks for.
 ///
-/// The container chooses only the path, so it cannot reach another host.
+/// The container cannot reach any other host through the port.
+#[derive(Debug, Clone, Default)]
+pub struct Destinations {
+    by_host: BTreeMap<String, Destination>,
+}
+
+impl Destinations {
+    /// No service yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sends requests for `host`, such as `discord.com`, to `destination`.
+    #[must_use]
+    pub fn with(mut self, host: &str, destination: Destination) -> Self {
+        let _previous = self.by_host.insert(host.to_ascii_lowercase(), destination);
+        self
+    }
+
+    /// The names that the container knows the services by.
+    pub fn hosts(&self) -> impl Iterator<Item = &str> {
+        self.by_host.keys().map(String::as_str)
+    }
+
+    pub(crate) fn of(&self, outbound: &Outbound) -> Option<&Destination> {
+        self.by_host.get(&outbound.host)
+    }
+}
+
+/// One service.
 #[derive(Clone)]
 pub struct Destination {
     base: String,
@@ -141,7 +171,7 @@ impl Destination {
     pub(crate) fn key(&self, outbound: &Outbound) -> EffectKey {
         EffectKey::new(
             outbound.method.as_str(),
-            &outbound.path_and_query,
+            format!("{}{}", outbound.host, outbound.path_and_query),
             body::digest(
                 &outbound.headers,
                 &outbound.body,
@@ -169,6 +199,22 @@ impl Destination {
             .then(|| self.answers.get(outbound.path_and_query.as_str()))
             .flatten()
     }
+
+    fn request(&self, outbound: Outbound) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
+        let uri = format!("{}{}", self.base, outbound.path_and_query);
+        let mut request = Request::builder()
+            .method(outbound.method)
+            .uri(uri)
+            .body(Full::new(outbound.body))?;
+        let headers = request.headers_mut();
+        for (name, value) in forwarded(&outbound.headers) {
+            let _new = headers.append(name, value.clone());
+        }
+        for (name, value) in &self.headers {
+            let _previous = headers.insert(name, value.clone());
+        }
+        Ok(request)
+    }
 }
 
 impl fmt::Debug for Destination {
@@ -184,6 +230,8 @@ impl fmt::Debug for Destination {
 #[derive(Debug, Clone)]
 pub(crate) struct Outbound {
     method: Method,
+    /// In lower case and without a port.
+    host: String,
     path_and_query: String,
     headers: HeaderMap,
     body: Bytes,
@@ -202,8 +250,13 @@ impl Outbound {
             .path_and_query()
             .map_or("/", |path| path.as_str())
             .to_owned();
+        let host = headers
+            .get(header::HOST)
+            .and_then(|host| host.to_str().ok());
+        let host = host.unwrap_or_default().split(':').next();
         Self {
             method,
+            host: host.unwrap_or_default().to_ascii_lowercase(),
             path_and_query,
             headers,
             body,
@@ -211,15 +264,14 @@ impl Outbound {
     }
 }
 
-/// Sends requests to one [`Destination`].
+/// Sends requests to their [`Destination`].
 #[derive(Debug, Clone)]
 pub(crate) struct Sender {
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
-    destination: Destination,
 }
 
 impl Sender {
-    pub(crate) fn new(destination: Destination) -> Result<Self, DestinationError> {
+    pub(crate) fn new() -> Result<Self, DestinationError> {
         let connector = HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
             .map_err(unusable)?
@@ -230,26 +282,27 @@ impl Sender {
         let client = Client::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(connector);
-        Ok(Self {
-            client,
-            destination,
-        })
+        Ok(Self { client })
     }
 
-    pub(crate) const fn destination(&self) -> &Destination {
-        &self.destination
-    }
-
-    pub(crate) async fn send(&self, outbound: Outbound) -> RecordedOutcome {
-        match timeout(PATIENCE, self.exchange(outbound)).await {
+    pub(crate) async fn send(
+        &self,
+        destination: &Destination,
+        outbound: Outbound,
+    ) -> RecordedOutcome {
+        match timeout(PATIENCE, self.exchange(destination, outbound)).await {
             Ok(Ok(response)) => RecordedOutcome::Response(response),
             Ok(Err(failure)) => failure,
             Err(elapsed) => failed(FailureKind::TimedOut, &elapsed),
         }
     }
 
-    async fn exchange(&self, outbound: Outbound) -> Result<RecordedResponse, RecordedOutcome> {
-        let request = self
+    async fn exchange(
+        &self,
+        destination: &Destination,
+        outbound: Outbound,
+    ) -> Result<RecordedResponse, RecordedOutcome> {
+        let request = destination
             .request(outbound)
             .map_err(|error| failed(FailureKind::Refused, &error))?;
         let response = self
@@ -270,22 +323,6 @@ impl Sender {
             headers,
             body.to_bytes().to_vec(),
         ))
-    }
-
-    fn request(&self, outbound: Outbound) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
-        let uri = format!("{}{}", self.destination.base, outbound.path_and_query);
-        let mut request = Request::builder()
-            .method(outbound.method)
-            .uri(uri)
-            .body(Full::new(outbound.body))?;
-        let headers = request.headers_mut();
-        for (name, value) in forwarded(&outbound.headers) {
-            let _new = headers.append(name, value.clone());
-        }
-        for (name, value) in &self.destination.headers {
-            let _previous = headers.insert(name, value.clone());
-        }
-        Ok(request)
     }
 }
 

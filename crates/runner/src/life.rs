@@ -1,13 +1,14 @@
 //! One run of the program, under one generation.
 
 use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use lenticel_core::{
     CursorAdvance, Draft, InputPos, PlotError, PlotSnapshot, PlotStore, TurnCommit, TurnId,
     TurnOrigin, TurnTrigger,
 };
-use lenticel_http::{DestinationError, EffectError, EffectPort, PortEvent};
+use lenticel_http::{DestinationError, Destinations, EffectError, EffectPort, PortEvent};
 use lenticel_ws::discord::{
     GuestConnection, GuestEvent, GuestListener, LinkError, Notice, Stopped as SessionStopped,
 };
@@ -184,6 +185,7 @@ impl<'a> Life<'a> {
         let gateway = TcpListener::bind("127.0.0.1:0").await?;
         let effects = TcpListener::bind("127.0.0.1:0").await?;
         let control = Control::listen().await?;
+        let destinations = self.worker.destinations(GATEWAY)?;
         let mut guest = self.worker.start(vec![
             (
                 "LENTICEL_EVENTS",
@@ -191,18 +193,14 @@ impl<'a> Life<'a> {
             ),
             (
                 "LENTICEL_ROUTES",
-                format!("discord.com={}", effects.local_addr()?),
+                routes(&destinations, effects.local_addr()?),
             ),
             ("LENTICEL_CONTROL", control.address().to_string()),
         ])?;
         let mut ports = Ports {
             listener: GuestListener::new(gateway, GATEWAY),
             gateway: Gateway::Absent,
-            effects: EffectPort::new(
-                self.snapshot.generation(),
-                effects,
-                self.worker.destination(GATEWAY)?,
-            )?,
+            effects: EffectPort::new(self.snapshot.generation(), effects, destinations)?,
             control,
         };
         let death = self.serve(&mut ports, &mut guest, store, source).await;
@@ -501,6 +499,15 @@ impl<'a> Life<'a> {
         source.committed();
         Ok(())
     }
+}
+
+/// The setting that sends requests for each destination to `port`.
+fn routes(destinations: &Destinations, port: SocketAddr) -> String {
+    let routes: Vec<_> = destinations
+        .hosts()
+        .map(|host| format!("{host}={port}"))
+        .collect();
+    routes.join(",")
 }
 
 fn restart(reason: &str) -> Death {

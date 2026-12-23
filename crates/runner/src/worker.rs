@@ -7,7 +7,7 @@ use lenticel_core::{
     AmbiguousPolicy, EffectSlot, Generation, OpenedTurn, PlotError, PlotStore, RecordedResponse,
     TurnId,
 };
-use lenticel_http::{Destination, DestinationError, NonceField, TurnEffects};
+use lenticel_http::{Destination, DestinationError, Destinations, NonceField, TurnEffects};
 use lenticel_ws::discord::{LinkError, Stopped as SessionStopped};
 use tokio::time::sleep;
 
@@ -26,6 +26,7 @@ pub struct DiscordWorker {
     token: String,
     gateway_url: String,
     api_url: String,
+    services: Destinations,
     policy: AmbiguousPolicy,
     max_attempts: u32,
     turn_timeout: Duration,
@@ -43,6 +44,7 @@ impl DiscordWorker {
             token: token.into(),
             gateway_url: "wss://gateway.discord.gg".to_owned(),
             api_url: "https://discord.com".to_owned(),
+            services: Destinations::new(),
             policy: AmbiguousPolicy::Halt,
             max_attempts: 5,
             turn_timeout: Duration::from_secs(300),
@@ -87,9 +89,20 @@ impl DiscordWorker {
         self.program.start(ports)
     }
 
+    /// Sends the program's requests for `host` to `service`, and records them like those to Discord.
+    ///
+    /// For services whose answers shape what the program does, such as an API of
+    /// a language model. Requests to any other host leave the program directly,
+    /// and an event that is handled again repeats them.
+    #[must_use]
+    pub fn with_service(mut self, host: &str, service: Destination) -> Self {
+        self.services = self.services.with(host, service);
+        self
+    }
+
     /// Discord's API, except for the address of the Gateway: asking for that
     /// each time the program starts would tell nothing new.
-    pub(crate) fn destination(&self, gateway: &str) -> Result<Destination, DestinationError> {
+    pub(crate) fn destinations(&self, gateway: &str) -> Result<Destinations, DestinationError> {
         let body = serde_json::json!({
             "url": gateway,
             "shards": 1,
@@ -99,10 +112,11 @@ impl DiscordWorker {
         });
         let json = ("content-type".to_owned(), b"application/json".to_vec());
         let answer = RecordedResponse::new(200, vec![json], body.to_string().into_bytes());
-        Ok(Destination::new(&self.api_url)?
+        let discord = Destination::new(&self.api_url)?
             .with_header("authorization", &format!("Bot {}", self.token))?
             .with_answer("/api/v10/gateway/bot", answer)
-            .with_nonce(NonceField::new("/messages", "nonce").switched_on_by("enforce_nonce")))
+            .with_nonce(NonceField::new("/messages", "nonce").switched_on_by("enforce_nonce"));
+        Ok(self.services.clone().with("discord.com", discord))
     }
 
     /// Starts tracking the requests of a turn, unless its event failed too often.
