@@ -10,7 +10,7 @@ LENTICEL_ROUTES="discord.com=127.0.0.1:9101"
 LENTICEL_CONTROL="127.0.0.1:9102"
 ```
 
-It does three things:
+It does four things:
 
 - **Redirects connections.** Connections to the named hosts go to Lenticel, whatever library opens
   them. TLS ends there: the program believes it has a secure connection, and Lenticel opens the real
@@ -22,6 +22,9 @@ It does three things:
 - **Marks background requests.** A request on a `LENTICEL_ROUTES` connection that no event caused,
   such as those of a starting program, gets the header `lenticel-turn: none`. Lenticel does not
   record it as part of the open turn.
+- **Repeats random values.** If an event is handled again after a crash, `Math.random` and
+  `node:crypto` give the turn the same values again. Requests that carry them then match the recorded
+  ones. Background work gets real randomness.
 
 A handler may also wait for another event, such as a click on a button it has just sent. That event
 comes in a later turn, so a turn is also over when only promises are left and nothing has happened
@@ -31,8 +34,7 @@ dies before that, the rest of the handler is lost, as it is without Lenticel.
 ## Control protocol
 
 Lines of text over TCP. `<turn>` is any word. `<seed>` is 32 secret bytes in hexadecimal that are the
-same each time the event is delivered. The Python preload draws the turn's random values from it;
-this one does not use it yet.
+same each time the event is delivered. The preload draws the random values of the turn from it.
 
 | Runner | Program | Meaning |
 | --- | --- | --- |
