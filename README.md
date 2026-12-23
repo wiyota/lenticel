@@ -49,6 +49,7 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
 - [`crates/redis`](crates/redis): Stands between a program and its Redis server. Records the
   reply of each command in a turn there, and gives the same one when the turn runs again.
 - [`crates/tls`](crates/tls): TLS settings that the ports share.
+- [`crates/conformance`](crates/conformance): Random calls with which a store tests itself against `MemoryPlot`
 - [`crates/harness`](crates/harness): Test bench for the falsification
   experiments. `lenticel-plotd` keeps a `MemoryPlot` in its own process, so it
   outlives runners killed by an experiment.

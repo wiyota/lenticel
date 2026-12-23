@@ -775,6 +775,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "lenticel-conformance"
+version = "0.0.1"
+dependencies = [
+ "lenticel-core",
+ "proptest",
+]
+
+[[package]]
 name = "lenticel-core"
 version = "0.0.1"
 dependencies = [
@@ -787,6 +795,7 @@ dependencies = [
 name = "lenticel-harness"
 version = "0.0.1"
 dependencies = [
+ "lenticel-conformance",
  "lenticel-core",
  "lenticel-runner",
  "postcard",
@@ -822,6 +831,7 @@ dependencies = [
  "bytes",
  "fallible-iterator",
  "fastrand",
+ "lenticel-conformance",
  "lenticel-core",
  "lenticel-tls",
  "postcard",

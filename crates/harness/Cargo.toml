@@ -21,6 +21,7 @@ postcard.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+lenticel-conformance.workspace = true
 lenticel-runner.workspace = true
 proptest.workspace = true
 tempfile.workspace = true

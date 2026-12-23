@@ -1,6 +1,18 @@
 //! Random store calls, and the check that a store answers them as a [`MemoryPlot`] does.
 //!
-//! `lenticel-postgres` uses this file too.
+//! Every [`PlotStore`], in this repository or in that of a database, tests itself with these:
+//!
+//! ```
+//! use lenticel_conformance::{answers_like_memory, calls};
+//! use lenticel_core::MemoryPlot;
+//! use proptest::prelude::*;
+//!
+//! proptest!(|(calls in prop::collection::vec(calls(), 1..60))| {
+//!     answers_like_memory(&mut MemoryPlot::new(), &calls);
+//! });
+//! ```
+
+#![expect(clippy::expect_used, reason = "a failure here is a failed test")]
 
 use std::collections::BTreeSet;
 
@@ -13,26 +25,45 @@ use lenticel_core::{
 use proptest::prelude::*;
 
 /// A store call in small numbers, so that random sequences often agree with the Plot's state.
+///
+/// An event is an epoch and a cursor in it, a request is the number in its path.
 #[derive(Debug, Clone)]
-pub(crate) enum Call {
+#[non_exhaustive]
+pub enum Call {
+    /// [`PlotStore::claim`].
     Claim,
+    /// [`PlotStore::verify_generation`].
     Verify,
+    /// [`PlotStore::open_turn`] for an event, or for a timer.
     Open(Option<(u8, u8)>),
+    /// [`PlotStore::save_session_bootstrap`] of an epoch and its first cursor.
     Session(u8, u8),
+    /// [`PlotStore::receive`] of an event with a payload, or of one passed over.
     Receive(u8, u8, Option<u8>),
+    /// [`PlotStore::advance_level0_cursor`] to an event.
     Level0(u8, u8),
+    /// [`PlotStore::read`] of a key.
     Read(u8),
+    /// [`PlotStore::record_intent`] of a request.
     Intent(u8),
+    /// [`PlotStore::prepare_ambiguous_retry`] of a request.
     Retry(u8),
+    /// [`PlotStore::record_outcome`] of a request, with a status.
     Outcome(u8, u16),
+    /// [`PlotStore::commit_turn`] with the consumed requests, and with keys to write or delete.
     Commit(BTreeSet<u8>, Vec<(u8, Option<i8>)>),
+    /// [`PlotStore::skip_poison_turn`].
     Skip,
+    /// [`FencedCommand::AddI64`] to a key.
     Add(u8, i64),
+    /// [`FencedCommand::Write`] of a key and a value, which lives until millisecond 5 of 1970.
     Put(u8, u8),
+    /// [`FencedCommand::Native`] in a protocol that no store speaks yet.
     Native,
 }
 
-pub(crate) fn calls() -> impl Strategy<Value = Call> {
+/// Calls that a [`Vec`] strategy can put in any order.
+pub fn calls() -> impl Strategy<Value = Call> {
     let small = 0..3_u8;
     let origin = prop::option::of((prop_oneof![4 => Just(1_u8), 1 => Just(2)], 0..3_u8));
     let consumed = prop_oneof![
@@ -190,7 +221,11 @@ impl Caller {
 }
 
 /// Makes `calls` on `store`, which nobody has claimed yet, and on a [`MemoryPlot`].
-pub(crate) fn answers_like_memory(store: &mut impl PlotStore, calls: &[Call]) {
+///
+/// # Panics
+///
+/// Panics if the answers differ.
+pub fn answers_like_memory(store: &mut impl PlotStore, calls: &[Call]) {
     let mut local = MemoryPlot::new();
 
     let first = local.claim();

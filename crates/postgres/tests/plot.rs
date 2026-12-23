@@ -2,15 +2,13 @@
 
 #![cfg(test)]
 
-#[path = "../../harness/tests/same_as_memory/calls.rs"]
-mod calls;
 #[path = "shared/scratch.rs"]
 mod scratch;
 
 use std::collections::BTreeSet;
 use std::thread;
 
-use calls::Call;
+use lenticel_conformance::{Call, answers_like_memory, calls};
 use lenticel_core::{
     CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectRecord, EffectSlot, Generation,
     InputPos, PlotError, PlotStore as _, TurnCommit, TurnId, TurnOrigin, TurnTrigger,
@@ -34,10 +32,10 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     #[test]
     fn answers_like_a_memory_plot(
-        calls in prop::collection::vec(calls::calls().prop_map(without_key_values), 1..60)
+        calls in prop::collection::vec(calls().prop_map(without_key_values), 1..60)
     ) {
         let scratch = Scratch::new();
-        calls::answers_like_memory(&mut scratch.plot(), &calls);
+        answers_like_memory(&mut scratch.plot(), &calls);
     }
 }
 

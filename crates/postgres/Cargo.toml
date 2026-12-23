@@ -27,6 +27,7 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+lenticel-conformance.workspace = true
 proptest.workspace = true
 
 [lints]
