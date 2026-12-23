@@ -1,6 +1,7 @@
 //! [`PlotStore`] over the tables.
 
 use std::fmt;
+use std::net::TcpListener;
 
 use lenticel_core::{
     CursorAdvance, EffectRecord, EffectSlot, FencedCommand, FencedReply, Generation, InputPos,
@@ -10,8 +11,12 @@ use lenticel_core::{
 use postgres::Config;
 use rustls::ClientConfig;
 
+use crate::dial::Server;
+use crate::hub::{Committed, Hub};
 use crate::link::Link;
-use crate::session::{Change, Journal, Session};
+use crate::port::Port;
+use crate::session::{Change, Session};
+use crate::sql::{Journal, Plot};
 use crate::tls::public_authorities;
 
 /// Plot of one Worker in a `PostgreSQL` database.
@@ -24,7 +29,9 @@ use crate::tls::public_authorities;
 pub struct PostgresPlot {
     config: Config,
     tls: ClientConfig,
-    name: String,
+    plot: Plot,
+    /// Where the program connects, if Lenticel carries its statements.
+    port: Option<Port>,
     owned: Option<Owned>,
 }
 
@@ -38,7 +45,7 @@ struct Owned {
 impl fmt::Debug for PostgresPlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PostgresPlot")
-            .field("name", &self.name)
+            .field("name", &self.plot.name())
             .field("owned", &self.owned)
             .finish_non_exhaustive()
     }
@@ -60,7 +67,8 @@ impl PostgresPlot {
         Ok(Self {
             config,
             tls: public_authorities()?,
-            name,
+            plot: Plot::new(name),
+            port: None,
             owned: None,
         })
     }
@@ -70,6 +78,20 @@ impl PostgresPlot {
     pub fn with_tls(mut self, tls: ClientConfig) -> Self {
         self.tls = tls;
         self
+    }
+
+    /// Serves the program its database on `listener`, from the next claim on.
+    ///
+    /// The program needs a connection string with the listener's address; user, password
+    /// and database in it are ignored. Anyone who can connect to `listener` acts as the
+    /// user of this Plot's `config`, so only the program may reach it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlotError::Backend`] if the port cannot start.
+    pub fn with_data_port(mut self, listener: TcpListener) -> Result<Self, PlotError> {
+        self.port = Some(Port::start(listener)?);
+        Ok(self)
     }
 
     /// Decides a change on the state, then writes it, or only checks the fence if refused.
@@ -83,27 +105,57 @@ impl PostgresPlot {
             Ok((answer, change)) => (Ok(answer), change),
             Err(refusal) => (Err(refusal), Change::Unchanged),
         };
-        let written = owned
-            .link
-            .call(move |session| session.write(generation, &change));
+        let written = self.write(&owned.link, generation, change);
         let answer = written.and(answer);
         // After such a failure the state and the tables may differ.
         if !matches!(answer, Err(PlotError::Backend(_))) {
             self.owned = Some(owned);
+        } else if let Some(port) = &self.port {
+            // The program must not go on without its Plot.
+            port.stop()?;
         }
         answer
+    }
+
+    /// Writes `change`; the end of a turn together with what the program wrote in it.
+    fn write(&self, link: &Link, generation: Generation, change: Change) -> Result<(), PlotError> {
+        if let (Some(port), Change::Moved(to)) = (&self.port, &change)
+            && to.leaves_no_turn()
+        {
+            match port.commit(self.plot.movement(generation, to))? {
+                Committed::Together => return Ok(()),
+                Committed::Nothing | Committed::Unfenced => {}
+            }
+        }
+        let sequences = match (&self.port, &change) {
+            (Some(port), Change::Effect { .. }) => port.sequences()?,
+            _ => None,
+        };
+        link.call(move |session| {
+            if let Some(before) = sequences {
+                session.save_sequences(generation, &before)?;
+            }
+            session.write(generation, &change)
+        })
     }
 }
 
 impl PlotStore for PostgresPlot {
     fn claim(&mut self) -> Result<PlotSnapshot, PlotError> {
         self.owned = None;
-        let (config, tls, name) = (self.config.clone(), self.tls.clone(), self.name.clone());
+        if let Some(port) = &self.port {
+            port.stop()?;
+        }
+        let (config, tls, plot) = (self.config.clone(), self.tls.clone(), self.plot.clone());
         let (link, (state, snapshot)) = Link::start(move || {
-            let (session, state, snapshot) = Session::claim(&config, tls, name)?;
+            let (session, state, snapshot) = Session::claim(&config, tls, plot)?;
             Ok((session, (state, snapshot)))
         })?;
         self.owned = Some(Owned { state, link });
+        if let Some(port) = &self.port {
+            let server = Server::new(self.config.clone(), self.tls.clone());
+            port.serve(Hub::new(server, self.plot.clone(), snapshot.generation()))?;
+        }
         Ok(snapshot)
     }
 
@@ -121,7 +173,7 @@ impl PlotStore for PostgresPlot {
         expected_pos: InputPos,
         trigger: TurnTrigger,
     ) -> Result<OpenedTurn, PlotError> {
-        self.change(generation, |state| {
+        let opened = self.change(generation, |state| {
             let opened = state.open_turn(generation, expected_pos, trigger)?;
             let journal = match opened.abandoned() {
                 Some(_) => Journal::Prune,
@@ -129,7 +181,11 @@ impl PlotStore for PostgresPlot {
             };
             let change = Change::moved(state, journal)?;
             Ok((opened, change))
-        })
+        })?;
+        if let Some(port) = &self.port {
+            port.open_turn()?;
+        }
+        Ok(opened)
     }
 
     fn save_session_bootstrap(

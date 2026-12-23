@@ -632,13 +632,20 @@ dependencies = [
 name = "lenticel-postgres"
 version = "0.0.1"
 dependencies = [
+ "bytes",
+ "fallible-iterator",
+ "fastrand",
  "lenticel-core",
  "postcard",
  "postgres",
+ "postgres-protocol",
  "proptest",
  "rustls",
  "serde",
+ "tokio",
  "tokio-postgres-rustls",
+ "tokio-rustls",
+ "tracing",
  "webpki-roots 1.0.12",
 ]
 
