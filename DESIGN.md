@@ -232,7 +232,7 @@ In BFT namespaces (`crates/replication/bft`), independent operators cannot trust
 
 Inspecting [`crates/storage/src/group.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/storage/src/group.rs) and [`crates/access/sdk/src/map.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/access/sdk/src/map.rs) in OleaphDB establishes the exact key-grouping rules required so shard splits never scatter a Worker's Plot.
 
-**Status (2026-12-23):** the crate `oleaph-lenticel` in the OleaphDB repository implements `PlotStore` with Layout A. It keeps three things differently from the first plan below: an event of the inbox has a key of its own (`{<wid>}:__lenticel:inbox`, place), a request's key is a hash of its slot, because a URI may be of any length, and every write after `claim` is decided by `PlotState` in the runner, so its script checks only the generation. The lease (§4.3), Layout B and native commands are not implemented.
+**Status (2026-12-23):** the crate `oleaph-lenticel` in the OleaphDB repository implements `PlotStore` with Layout A. It keeps three things differently from the first plan below: an event of the inbox has a key of its own (`{<wid>}:__lenticel:inbox`, place), a request's key is a hash of its slot, because a URI may be of any length, and every write after `claim` is decided by `PlotState` in the runner, so its script checks only the generation. `OleaphLease` there is the lease of §4.3. Layout B and native commands are not implemented.
 
 ### 4.1 Unsplittable Key Layouts (`group::whole`)
 
@@ -376,6 +376,7 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
 - **First results (2026-12-23, three OleaphDB nodes on one machine, simulated Discord, the bot of [`trials/discord`](trials/discord)):**
   - The runner and the node that leads the shard were killed together, and a runner with another identity went on: 9 times during 50 messages. Every message was handled once.
   - A runner was stopped with `SIGSTOP`, another took over, and 1.5 s later the first went on: 3 times during 50 messages. Every message was handled once. One of the old runners had a turn open and stopped with `Superseded`; the other two had nothing to write, so they did not notice within 8 s.
+  - With the lease of §4.3 (6 s) and `keep` on all three nodes, nobody started runners by hand. The active runner and the node that led the shard were killed together 8 times during 60 messages: every message was handled once, and the bot was ready elsewhere 5.3 to 6.3 s after the kill. An idle runner that was stopped with `SIGSTOP` until another had taken over killed its program within 25 ms of going on, 5 times of 5.
   - Still to do: a pause between the two steps of a claim, and nodes on separate machines.
 - **Experiment 5:** Benchmark direct `oleaph redis` vs. Lenticel Level 0 (fenced `MULTI`) vs. Lenticel Level 1 (1-RTT `commit_turn` collapsing $M$ writes) on 3 CFT nodes.
 
