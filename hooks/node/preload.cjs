@@ -19,6 +19,7 @@ redirect({
   events: process.env.LENTICEL_EVENTS,
   routes: process.env.LENTICEL_ROUTES,
   onEventSocket: (socket) => turns.follow(socket),
+  onRoutedSocket: (socket) => turns.route(socket),
 });
 if (process.env.LENTICEL_CONTROL) {
   require('./control.cjs').attach(process.env.LENTICEL_CONTROL, turns);

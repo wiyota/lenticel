@@ -10,7 +10,7 @@ LENTICEL_ROUTES="discord.com=127.0.0.1:9101"
 LENTICEL_CONTROL="127.0.0.1:9102"
 ```
 
-It does two things:
+It does three things:
 
 - **Redirects connections.** Connections to the named hosts go to Lenticel, whatever library opens
   them. TLS ends there: the program believes it has a secure connection, and Lenticel opens the real
@@ -19,6 +19,9 @@ It does two things:
   belongs to the open turn: promises, one-shot timers, file and DNS operations, requests on other
   connections, child processes. The turn is over when all of it has finished. Timers that repeat, are
   unref'd or take more than 5 seconds count as background work.
+- **Marks background requests.** A request on a `LENTICEL_ROUTES` connection that no event caused,
+  such as those of a starting program, gets the header `lenticel-turn: none`. Lenticel does not
+  record it as part of the open turn.
 
 A handler may also wait for another event, such as a click on a button it has just sent. That event
 comes in a later turn, so a turn is also over when only promises are left and nothing has happened

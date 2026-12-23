@@ -25,7 +25,7 @@ const LARGEST_RESPONSE: usize = 8 * 1024 * 1024;
 const PATIENCE: Duration = Duration::from_secs(120);
 
 /// Headers that belong to one connection, and those the client sets itself.
-const NOT_FORWARDED: [HeaderName; 10] = [
+const NOT_FORWARDED: [HeaderName; 11] = [
     header::CONNECTION,
     header::CONTENT_LENGTH,
     header::HOST,
@@ -36,7 +36,20 @@ const NOT_FORWARDED: [HeaderName; 10] = [
     header::TRAILER,
     header::TRANSFER_ENCODING,
     header::UPGRADE,
+    CAUSE,
 ];
+
+/// Set by the preload to `none` on requests that no event caused.
+const CAUSE: HeaderName = HeaderName::from_static("lenticel-turn");
+
+/// Why the container sends a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// An event, as far as is known.
+    Turn,
+    /// Its own background work, such as its start.
+    Background,
+}
 
 /// A [`Destination`] setting that cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +190,13 @@ pub(crate) struct Outbound {
 }
 
 impl Outbound {
+    pub(crate) fn cause(&self) -> Cause {
+        match self.headers.get(CAUSE) {
+            Some(value) if value == "none" => Cause::Background,
+            Some(_) | None => Cause::Turn,
+        }
+    }
+
     pub(crate) fn new(method: Method, uri: &Uri, headers: HeaderMap, body: Bytes) -> Self {
         let path_and_query = uri
             .path_and_query()

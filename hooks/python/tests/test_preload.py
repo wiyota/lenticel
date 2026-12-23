@@ -75,6 +75,63 @@ asyncio.run(main())
         self.assertEqual(output.splitlines(), wanted)
 
 
+class Origin(unittest.TestCase):
+    def test_a_request_says_if_no_event_caused_it(self):
+        events, events_at = listen()
+        service, service_at = listen()
+        control, control_at = listen()
+        program = start(
+            r"""
+import asyncio, http.client
+busy = False
+async def ask(who):
+    reader, writer = await asyncio.open_connection('api.example.com', 443, ssl=True)
+    writer.write(f'POST /{who} HTTP/1.1\r\nhost: x\r\n'.encode())
+    writer.write(b'content-length: 0\r\n\r\n')
+    await reader.read()
+def ask_from_thread():
+    http.client.HTTPSConnection('api.example.com').request('GET', '/thread')
+async def start_up():
+    while not busy:
+        await asyncio.sleep(0.01)
+    await ask('start-up')
+async def main():
+    global busy
+    keep = asyncio.create_task(start_up())
+    reader, writer = await asyncio.open_connection('events.example.com', 80)
+    await reader.readline()
+    busy = True
+    await ask('turn')
+    await asyncio.to_thread(ask_from_thread)
+    await keep
+asyncio.run(main())
+""",
+            LENTICEL_EVENTS=f"events.example.com={events_at}",
+            LENTICEL_ROUTES=f"api.example.com={service_at}",
+            LENTICEL_CONTROL=control_at,
+        )
+        self.addCleanup(program.stdout.close)
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+        runner, source = control.accept()[0], events.accept()[0]
+        for item in (events, service, control, runner, source):
+            self.addCleanup(item.close)
+        runner.sendall(b"begin 1\n")
+        self.assertEqual(runner.recv(100), b"begun 1\n")
+        source.sendall(b"event\n")
+        marked = {}
+        for _ in range(3):
+            connection = service.accept()[0]
+            connection.settimeout(20)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += connection.recv(1000)
+            connection.close()
+            path = head.split()[1].decode()
+            marked[path] = b"\r\nlenticel-turn: none\r\n" in head
+        self.assertEqual(marked, {"/start-up": True, "/turn": False, "/thread": False})
+
+
 class TurnEnds(unittest.TestCase):
     def setUp(self):
         events, events_at = listen()

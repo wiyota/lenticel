@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::effects::{EffectError, RequestId, Step, TurnEffects};
-use crate::exchange::{Destination, DestinationError, Outbound, Sender};
+use crate::exchange::{Cause, Destination, DestinationError, Outbound, Sender};
 
 /// Largest request accepted from the container.
 const LARGEST_REQUEST: usize = 32 * 1024 * 1024;
@@ -45,9 +45,10 @@ enum Event {
 
 /// Serves one container: its requests to one [`Destination`].
 ///
-/// Requests during a turn belong to that turn and go through its journal.
-/// Requests between turns, such as those of a starting bot, are only fenced
-/// and may repeat after a crash.
+/// Requests during a turn belong to that turn and go through its journal,
+/// unless their header `lenticel-turn` says `none`. Those and requests between
+/// turns, such as those of a starting bot, are only fenced and may repeat after
+/// a crash.
 ///
 /// Dropping the port closes the container's connections.
 #[derive(Debug)]
@@ -175,7 +176,8 @@ impl EffectPort {
             respond(reply, RecordedOutcome::Response(response.clone()));
             return Ok(());
         }
-        let Some(turn) = &mut self.turn else {
+        let turn = self.turn.as_mut();
+        let Some(turn) = turn.filter(|_| outbound.cause() == Cause::Turn) else {
             store.verify_generation(self.generation)?;
             tracing::debug!(request = %self.sender.destination().key(&outbound), "request outside of a turn");
             let sender = self.sender.clone();

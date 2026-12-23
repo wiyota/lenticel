@@ -19,6 +19,7 @@ import time
 import weakref
 from asyncio import base_events, base_subprocess, events, futures, selector_events
 
+from . import origin, redirect
 from .chance import Chance
 
 # How long tasks have to do nothing but wait before the turn is over without them.
@@ -112,7 +113,7 @@ class Turns:
             self._check(turn)
         self._check_later(turn)
 
-    def install(self, is_event_socket) -> None:
+    def install(self) -> None:
         """Watches every event loop that is created from now on."""
         turns = self
         init, run, cancel = events.Handle.__init__, events.Handle._run, events.Handle.cancel
@@ -121,6 +122,7 @@ class Turns:
         read_ready, write = transport._read_ready, transport.write
         writelines, lost = transport.writelines, transport._call_connection_lost
         timer_init = events.TimerHandle.__init__
+        is_event_socket = redirect.is_event_socket
 
         def handle_init(handle, callback, args, loop, context=None):
             init(handle, callback, args, loop, context)
@@ -172,13 +174,15 @@ class Turns:
 
         # A connection is busy from a request until data comes back.
         def transport_write(self, data):
-            if not is_event_socket(self._sock):
-                turns._occupy(self)
+            if not is_event_socket(self._sock) and not turns._occupy(self):
+                if redirect.is_routed_socket(self._sock):
+                    data = origin.background(data)
             return write(self, data)
 
         def transport_writelines(self, data):
-            if not is_event_socket(self._sock):
-                turns._occupy(self)
+            if not is_event_socket(self._sock) and not turns._occupy(self):
+                if redirect.is_routed_socket(self._sock):
+                    data = [origin.background(b"".join(data))]
             return writelines(self, data)
 
         def transport_lost(self, error):
@@ -240,6 +244,11 @@ class Turns:
 
     def _scheduled(self, handle: events.Handle) -> None:
         turn = self._cause_now()
+        if turn is None and asyncio._get_running_loop() is None:
+            # Another thread knows no cause. It may well work for the open turn.
+            # The result of a job goes to a task whose cause is known.
+            is_result = getattr(handle._callback, "__module__", None) == futures.__name__
+            turn = None if is_result else self._current
         if turn is None:
             return
         key = id(handle)

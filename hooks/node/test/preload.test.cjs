@@ -198,3 +198,56 @@ test('the runner learns over the control socket when a turn is over', async () =
   events.close();
   control.close();
 });
+
+test('a request says if no event caused it', async () => {
+  const marked = {};
+  const service = createServer((request, response) => {
+    marked[request.url] = request.headers['lenticel-turn'];
+    response.end('ok');
+  });
+  const events = net.createServer();
+  const control = net.createServer();
+  for (const server of [service, events, control]) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+  }
+  const at = (server) => `127.0.0.1:${server.address().port}`;
+  const printed = run(`
+    import https from 'node:https';
+    import net from 'node:net';
+    const ask = async (who) => {
+      await (await fetch('https://api.example.com/fetch-' + who, { method: 'POST', body: 'text' })).text();
+      await new Promise((done) => {
+        const request = https.request('https://api.example.com/https-' + who, { method: 'POST' });
+        request.on('response', (response) => response.resume().on('end', done));
+        request.write('te');
+        request.end('xt');
+      });
+    };
+    let isBusy = false;
+    const starting = new Promise((done) => {
+      const poll = setInterval(() => { if (isBusy) { clearInterval(poll); done(ask('start')); } }, 5);
+    });
+    const socket = net.connect(80, 'events.example.com');
+    socket.once('data', async () => {
+      isBusy = true;
+      await ask('turn');
+      await starting;
+      socket.destroy();
+    });
+  `, {
+    LENTICEL_EVENTS: `events.example.com=${at(events)}`,
+    LENTICEL_ROUTES: `api.example.com=${at(service)}`,
+    LENTICEL_CONTROL: at(control),
+  });
+  const [[runner], [source]] = await Promise.all([once(control, 'connection'), once(events, 'connection')]);
+  runner.write('begin 1\n');
+  await once(runner, 'data');
+  source.write('event');
+  assert.equal(await printed, '');
+  assert.deepEqual(marked, {
+    '/fetch-start': 'none', '/https-start': 'none', '/fetch-turn': undefined, '/https-turn': undefined,
+  });
+  service.closeAllConnections();
+  for (const server of [service, events, control]) server.close();
+});
