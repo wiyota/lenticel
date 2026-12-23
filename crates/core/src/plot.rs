@@ -89,6 +89,24 @@ impl PlotSnapshot {
         self
     }
 
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Generation,
+        InputPos,
+        Option<OpenTurn>,
+        Option<SessionBootstrap>,
+        Option<UpstreamCursor>,
+    ) {
+        (
+            self.generation,
+            self.input_pos,
+            self.open_turn,
+            self.session_bootstrap,
+            self.upstream_cursor,
+        )
+    }
+
     /// Newly granted fencing generation owned exclusively by this container lifecycle.
     #[must_use]
     pub const fn generation(&self) -> Generation {

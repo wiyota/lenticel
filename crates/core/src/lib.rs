@@ -14,6 +14,7 @@ mod effect;
 mod fence;
 mod memory;
 mod plot;
+mod state;
 mod turn;
 
 pub use draft::{Draft, DraftArithError, DraftEntry, KeyExpiry, WriteOp, WriteOpRef};
@@ -30,4 +31,5 @@ pub use memory::MemoryPlot;
 pub use plot::{
     CursorAdvance, FencedCommand, FencedReply, PlotError, PlotSnapshot, PlotStore, TurnCommit,
 };
+pub use state::PlotState;
 pub use turn::{OpenTurn, OpenedTurn, TurnTrigger};

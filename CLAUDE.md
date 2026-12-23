@@ -41,7 +41,7 @@
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace      # needs LENTICEL_TEST_POSTGRES=postgres://user:password@host/database
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 (cd hooks/node && node --test)
 (cd hooks/python && python3 -m unittest discover -s tests)

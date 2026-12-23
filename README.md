@@ -44,6 +44,8 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
 - [`hooks/node`](hooks/node): Preload for Node.js programs. Points their connections at
   Lenticel and tells when a turn is over.
 - [`hooks/python`](hooks/python): The same for asyncio programs in Python.
+- [`crates/postgres`](crates/postgres): Keeps the Plot in the program's own PostgreSQL
+  database.
 - [`crates/harness`](crates/harness): Test bench for the falsification
   experiments. `lenticel-plotd` keeps a `MemoryPlot` in its own process, so it
   outlives runners killed by an experiment.
