@@ -13,11 +13,13 @@
 
 mod control;
 mod guest;
+mod hooks;
 mod keep;
 mod life;
 mod source;
 mod worker;
 
 pub use guest::Program;
+pub use hooks::Hooks;
 pub use keep::keep;
 pub use worker::{DiscordWorker, FailedEvent, Stopped, run};

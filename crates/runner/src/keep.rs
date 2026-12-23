@@ -1,5 +1,6 @@
 //! Runs a worker on one of several machines at a time.
 
+use std::pin::pin;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
@@ -8,35 +9,42 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::worker::{DiscordWorker, Stopped, run};
+use crate::worker::{DiscordWorker, Stopped, run_until};
 
 /// How often the lease is asked for within its term, so that one lost answer does not cost it.
 const ASKED_PER_TERM: u32 = 3;
 
-/// Runs `worker` as [`run`] does whenever this runner holds `lease`, until something needs an
-/// operator.
+/// Runs `worker` as [`run`](crate::run) does whenever this runner holds `lease`, until something needs an
+/// operator or `asked` is over.
 ///
 /// Call it on every machine that may run the worker. One of them starts the program;
 /// the others wait. When that one dies, another starts the program at most a
 /// term and a third later. A runner that finds that it lost the lease, or that could not renew it
 /// for a `term`, kills its program and waits as the others do.
 ///
-/// Calls to `store` block the task, and those to `lease` a thread of their own. When this is
-/// cancelled, the program is killed and the lease freed soon after.
+/// Calls to `store` block the task, and those to `lease` a thread of their own. When `asked`
+/// is over, such as when the machine shuts down, the lease is free before this returns. When
+/// this is cancelled, the program is killed at once, and the lease freed soon after.
 pub async fn keep(
     store: &mut impl PlotStore,
     worker: &DiscordWorker,
     lease: impl Lease + Send + 'static,
     term: Duration,
+    asked: impl Future<Output = ()>,
 ) -> Stopped {
+    let mut asked = pin!(asked);
     let mut tenure = Tenure::start(lease, term);
     let stopped = loop {
-        if !tenure.begun().await {
+        let has_begun = tokio::select! {
+            has_begun = tenure.begun() => has_begun,
+            () = &mut asked => break Stopped::Asked,
+        };
+        if !has_begun {
             break Stopped::Unusable("the thread that renews the lease ended".to_owned());
         }
         tracing::info!("this runner holds the lease");
         let stopped = tokio::select! {
-            stopped = run(store, worker) => stopped,
+            stopped = run_until(store, worker, &mut asked) => stopped,
             () = tenure.ended() => {
                 tracing::warn!("this runner lost the lease");
                 continue;
@@ -46,11 +54,15 @@ pub async fn keep(
             // The store may be back soon.
             Stopped::Plot(error) => {
                 tracing::warn!(%error, "cannot claim the Plot");
-                sleep(pause(term)).await;
+                tokio::select! {
+                    () = sleep(pause(term)) => {}
+                    () = &mut asked => break Stopped::Asked,
+                }
             }
             // Its writes were refused before it saw that the lease was gone.
             Stopped::Superseded if !tenure.is_current() => {}
-            other @ (Stopped::Superseded
+            other @ (Stopped::Asked
+            | Stopped::Superseded
             | Stopped::Refused(_)
             | Stopped::Quarantined(_)
             | Stopped::Ambiguous(_)

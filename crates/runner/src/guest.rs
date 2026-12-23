@@ -7,6 +7,8 @@ use std::process::Stdio;
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::process::{Child, Command};
 
+use crate::hooks::Hooks;
+
 /// How to start the program.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -38,6 +40,25 @@ impl Program {
     pub fn env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.env.push((name.into(), value.into()));
         self
+    }
+
+    /// Has a Node.js or Python program load `hooks`, beside what its `NODE_OPTIONS` and
+    /// `PYTHONPATH` name. Other programs do not mind.
+    ///
+    /// # Errors
+    ///
+    /// If the path of the hooks cannot be in a `PYTHONPATH`.
+    pub fn hooked(self, hooks: &Hooks) -> io::Result<Self> {
+        let node = hooks.node_options(self.setting("NODE_OPTIONS").as_deref());
+        let python = hooks.python_path(self.setting("PYTHONPATH").as_deref())?;
+        Ok(self.env("NODE_OPTIONS", node).env("PYTHONPATH", python))
+    }
+
+    /// The environment variable `name` as the program would get it.
+    fn setting(&self, name: &str) -> Option<OsString> {
+        let own = self.env.iter().rev().find(|(other, _)| other == name);
+        own.map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os(name))
     }
 
     pub(crate) fn start(&self, ports: Vec<(&str, String)>) -> io::Result<Guest> {
