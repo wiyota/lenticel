@@ -575,7 +575,7 @@ pub trait PlotStore {
     /// [`PlotError::SessionEpochViolation`], [`PlotError::UnconsumedEffect`], or [`PlotError::Backend`].
     fn commit_turn(&mut self, commit: &TurnCommit<'_>) -> Result<(), PlotError>;
 
-    /// Operator action to advance past a quarantined poison turn, closing it and pruning its journal.
+    /// Advances past an event that failed too often, closing its turn and pruning its journal.
     ///
     /// # Errors
     ///

@@ -19,6 +19,17 @@ use crate::source::Source;
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
+/// What to do about an event that failed as often as it may.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedEvent {
+    /// Give it up, log an error and go on with the next one. What the program already sent
+    /// for it stays.
+    Skip,
+    /// Stop the runner with [`Stopped::Quarantined`], for an operator to look at it.
+    Stop,
+}
+
 /// Whether the requests of a turn go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Requests {
@@ -37,6 +48,7 @@ pub struct DiscordWorker {
     services: Destinations,
     policy: AmbiguousPolicy,
     max_attempts: u32,
+    on_failure: FailedEvent,
     turn_timeout: Duration,
     hold_timeout: Duration,
 }
@@ -57,6 +69,7 @@ impl DiscordWorker {
             services: Destinations::new(),
             policy: AmbiguousPolicy::Halt,
             max_attempts: 5,
+            on_failure: FailedEvent::Skip,
             turn_timeout: Duration::from_secs(300),
             hold_timeout: Duration::from_secs(30),
         }
@@ -82,11 +95,22 @@ impl DiscordWorker {
         self
     }
 
-    /// How often an event is delivered before the runner stops.
+    /// How often an event is delivered before it counts as failed.
     #[must_use]
     pub const fn max_attempts(mut self, attempts: u32) -> Self {
         self.max_attempts = attempts;
         self
+    }
+
+    /// What to do about an event that failed as often as it may. By default it is skipped.
+    #[must_use]
+    pub const fn on_failure(mut self, choice: FailedEvent) -> Self {
+        self.on_failure = choice;
+        self
+    }
+
+    pub(crate) const fn failed_event(&self) -> FailedEvent {
+        self.on_failure
     }
 
     /// How long a turn may go without a request before the program is killed.
