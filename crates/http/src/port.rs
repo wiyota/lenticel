@@ -1,0 +1,269 @@
+//! The server the container sends its requests to.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::mem;
+
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{HeaderName, HeaderValue};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use lenticel_core::{
+    EffectKey, EffectOccurrence, FailureKind, Generation, PlotStore, RecordedOutcome,
+    RecordedResponse,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+
+use crate::effects::{EffectError, RequestId, Step, TurnEffects};
+use crate::exchange::{Destination, DestinationError, Outbound, Sender};
+
+/// Largest request accepted from the container.
+const LARGEST_REQUEST: usize = 32 * 1024 * 1024;
+/// Requests that may wait for the runner; more wait in their connections.
+const QUEUE: usize = 64;
+
+type Reply = oneshot::Sender<RecordedOutcome>;
+
+/// Something for [`EffectPort::handle`].
+#[derive(Debug)]
+pub struct PortEvent(Event);
+
+#[derive(Debug)]
+enum Event {
+    /// The container sent a request.
+    Arrived(Outbound, Reply),
+    /// The service answered a request of the turn.
+    Finished(RequestId, RecordedOutcome),
+    /// A request outside of turns is over.
+    Untracked,
+}
+
+/// Serves one container: its requests to one [`Destination`].
+///
+/// Requests during a turn belong to that turn and go through its journal.
+/// Requests between turns, such as those of a starting bot, are only fenced
+/// and may repeat after a crash.
+///
+/// Dropping the port closes the container's connections.
+#[derive(Debug)]
+pub struct EffectPort {
+    generation: Generation,
+    sender: Sender,
+    arrivals: mpsc::Receiver<(Outbound, Reply)>,
+    exchanges: JoinSet<Event>,
+    turn: Option<TurnEffects>,
+    waiting: BTreeMap<RequestId, (Outbound, Reply)>,
+    /// Accepts connections until the port is dropped.
+    _server: JoinSet<()>,
+}
+
+impl EffectPort {
+    /// Serves requests from `listener` for the container of `generation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DestinationError`] if TLS cannot be set up.
+    pub fn new(
+        generation: Generation,
+        listener: TcpListener,
+        destination: Destination,
+    ) -> Result<Self, DestinationError> {
+        let (queue, arrivals) = mpsc::channel(QUEUE);
+        let mut server = JoinSet::new();
+        let _serving = server.spawn(serve(listener, queue));
+        Ok(Self {
+            generation,
+            sender: Sender::new(destination)?,
+            arrivals,
+            exchanges: JoinSet::new(),
+            turn: None,
+            waiting: BTreeMap::new(),
+            _server: server,
+        })
+    }
+
+    /// Starts a turn: requests from now on belong to it.
+    pub fn begin(&mut self, effects: TurnEffects) {
+        self.turn = Some(effects);
+    }
+
+    /// Ends the turn and returns what [`lenticel_core::TurnCommit::with_consumed`] takes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError::Diverged`] or [`EffectError::StillSending`].
+    pub fn end(&mut self) -> Result<BTreeSet<(EffectKey, EffectOccurrence)>, EffectError> {
+        self.waiting.clear();
+        self.turn
+            .take()
+            .map_or_else(|| Ok(BTreeSet::new()), TurnEffects::close)
+    }
+
+    /// Next thing to pass to [`EffectPort::handle`]. Can be cancelled.
+    ///
+    /// Returns `None` if the server stopped.
+    pub async fn next(&mut self) -> Option<PortEvent> {
+        tokio::select! {
+            arrived = self.arrivals.recv() => {
+                arrived.map(|(outbound, reply)| PortEvent(Event::Arrived(outbound, reply)))
+            }
+            Some(finished) = self.exchanges.join_next() => {
+                Some(PortEvent(finished.unwrap_or(Event::Untracked)))
+            }
+        }
+    }
+
+    /// Carries out one event, journaling it in `store`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError`] if the turn cannot go on.
+    pub fn handle(
+        &mut self,
+        store: &mut impl PlotStore,
+        PortEvent(event): PortEvent,
+    ) -> Result<(), EffectError> {
+        match event {
+            Event::Untracked => Ok(()),
+            Event::Arrived(outbound, reply) => self.arrived(store, outbound, reply),
+            Event::Finished(request, outcome) => {
+                if let Some(turn) = &mut self.turn {
+                    turn.finished(store, request, outcome.clone())?;
+                }
+                self.answer(request, outcome);
+                Ok(())
+            }
+        }
+    }
+
+    fn arrived(
+        &mut self,
+        store: &mut impl PlotStore,
+        outbound: Outbound,
+        reply: Reply,
+    ) -> Result<(), EffectError> {
+        if let Some(response) = self.sender.destination().answer(&outbound) {
+            respond(reply, RecordedOutcome::Response(response.clone()));
+            return Ok(());
+        }
+        let Some(turn) = &mut self.turn else {
+            store.verify_generation(self.generation)?;
+            let sender = self.sender.clone();
+            let _exchange = self.exchanges.spawn(async move {
+                respond(reply, sender.send(outbound).await);
+                Event::Untracked
+            });
+            return Ok(());
+        };
+        let (request, steps) = turn.ask(store, outbound.key())?;
+        let _absent = self.waiting.insert(request, (outbound, reply));
+        for step in steps {
+            match step {
+                Step::Answer(answered, outcome) => self.answer(answered, outcome),
+                Step::Send(sent) => self.send(sent),
+            }
+        }
+        Ok(())
+    }
+
+    fn answer(&mut self, request: RequestId, outcome: RecordedOutcome) {
+        if let Some((_, reply)) = self.waiting.remove(&request) {
+            respond(reply, outcome);
+        }
+    }
+
+    fn send(&mut self, request: RequestId) {
+        let Some((outbound, _)) = self.waiting.get(&request) else {
+            return;
+        };
+        let (sender, outbound) = (self.sender.clone(), outbound.clone());
+        let _exchange = self
+            .exchanges
+            .spawn(async move { Event::Finished(request, sender.send(outbound).await) });
+    }
+}
+
+/// Answers the container, if it still waits.
+fn respond(reply: Reply, outcome: RecordedOutcome) {
+    if reply.send(outcome).is_err() {
+        tracing::debug!("the container gave up on a request");
+    }
+}
+
+async fn serve(listener: TcpListener, queue: mpsc::Sender<(Outbound, Reply)>) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _address)) => {
+                    let _connection = connections.spawn(connection(stream, queue.clone()));
+                }
+                Err(error) => {
+                    tracing::error!(%error, "cannot accept connections from the container");
+                    return;
+                }
+            },
+            Some(_) = connections.join_next() => {}
+        }
+    }
+}
+
+async fn connection(stream: TcpStream, queue: mpsc::Sender<(Outbound, Reply)>) {
+    let service = service_fn(|request| async {
+        Ok::<_, Infallible>(relay(request, &queue).await.unwrap_or_else(plain))
+    });
+    let serving = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+    if let Err(error) = serving.await {
+        tracing::debug!(%error, "a connection from the container ended early");
+    }
+}
+
+/// Passes one request to the runner and waits for its outcome.
+async fn relay(
+    request: Request<Incoming>,
+    queue: &mpsc::Sender<(Outbound, Reply)>,
+) -> Result<Response<Full<Bytes>>, StatusCode> {
+    let (parts, body) = request.into_parts();
+    let body = Limited::new(body, LARGEST_REQUEST)
+        .collect()
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let outbound = Outbound::new(parts.method, &parts.uri, parts.headers, body.to_bytes());
+    let (reply, outcome) = oneshot::channel();
+    let queued = queue.send((outbound, reply)).await;
+    queued.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let outcome = outcome.await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    match outcome {
+        RecordedOutcome::Response(recorded) => {
+            replay(&recorded).map_err(|_| StatusCode::BAD_GATEWAY)
+        }
+        RecordedOutcome::TransportFailure {
+            kind: FailureKind::TimedOut,
+            ..
+        } => Err(StatusCode::GATEWAY_TIMEOUT),
+        RecordedOutcome::TransportFailure { .. } | _ => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+fn replay(recorded: &RecordedResponse) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+    let body = Full::new(Bytes::copy_from_slice(recorded.body()));
+    let mut response = Response::builder().status(recorded.status()).body(body)?;
+    for (name, value) in recorded.headers() {
+        let _new = response.headers_mut().append(
+            HeaderName::from_bytes(name.as_bytes())?,
+            HeaderValue::from_bytes(value)?,
+        );
+    }
+    Ok(response)
+}
+
+fn plain(status: StatusCode) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    let _previous = mem::replace(response.status_mut(), status);
+    response
+}
