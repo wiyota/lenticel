@@ -192,8 +192,9 @@ impl<'a> Life<'a> {
         mut self,
         store: &mut impl PlotStore,
         source: &mut Source,
+        asked: &mut (impl Future<Output = ()> + Unpin),
     ) -> (InputPos, Death) {
-        let death = match self.live(store, source).await {
+        let death = match self.live(store, source, asked).await {
             Ok(never) => match never {},
             Err(death) => death,
         };
@@ -204,6 +205,7 @@ impl<'a> Life<'a> {
         &mut self,
         store: &mut impl PlotStore,
         source: &mut Source,
+        asked: &mut (impl Future<Output = ()> + Unpin),
     ) -> Result<std::convert::Infallible, Death> {
         source.load(&self.snapshot)?;
         let gateway = TcpListener::bind("127.0.0.1:0").await?;
@@ -227,9 +229,13 @@ impl<'a> Life<'a> {
             effects: EffectPort::new(self.snapshot.generation(), effects, destinations)?,
             control,
         };
-        let death = self.serve(&mut ports, &mut guest, store, source).await;
+        let served = self.serve(&mut ports, &mut guest, store, source);
+        let death = tokio::select! {
+            death = served => death,
+            () = asked => Err(Death::Final(Stopped::Asked)),
+        };
         guest.kill().await;
-        if matches!(death, Err(Death::Restart(_))) {
+        if matches!(death, Err(Death::Restart(_) | Death::Final(Stopped::Asked))) {
             ports.effects.settle(store).await?;
         }
         death

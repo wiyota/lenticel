@@ -2,6 +2,7 @@
 
 #![cfg(test)]
 
+use std::future::pending;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -9,9 +10,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use lenticel_core::{
-    AmbiguousPolicy, Held, Holder, InputPos, Lease, LeaseError, MemoryPlot, PlotStore as _,
+    AmbiguousPolicy, Held, Holder, InputPos, Lease, LeaseError, MemoryLease, MemoryPlot,
+    PlotStore as _,
 };
-use lenticel_runner::{DiscordWorker, FailedEvent, Program, Stopped, keep, run};
+use lenticel_runner::{DiscordWorker, FailedEvent, Hooks, Program, Stopped, keep, run};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -134,12 +136,12 @@ impl Discord {
 /// The bot, with a directory where it remembers which deaths are done.
 fn worker(discord: &Discord, marks: &TempDir) -> DiscordWorker {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let preload = here.join("../../hooks/node/preload.cjs");
+    let hooks = Hooks::unpack(&marks.path().join("hooks")).expect("hooks");
     let program = Program::new("node")
-        .arg("--require")
-        .arg(preload)
         .arg(here.join("tests/bot.mjs"))
-        .env("MARKS", marks.path());
+        .env("MARKS", marks.path())
+        .hooked(&hooks)
+        .expect("hooked");
     DiscordWorker::new(program, "real").at(
         format!("ws://{}", discord.gateway),
         format!("http://{}", discord.api),
@@ -319,8 +321,33 @@ async fn a_bot_runs_only_while_its_runner_holds_the_lease() {
         }
     };
     tokio::select! {
-        stopped = keep(&mut plot, &worker, lease.clone(), TERM) => panic!("{stopped:?}"),
+        stopped = keep(&mut plot, &worker, lease.clone(), TERM, pending()) => panic!("{stopped:?}"),
         () = script => {}
     }
     assert_eq!(discord.received(), ["a"], "answered once");
+}
+
+#[tokio::test]
+async fn a_runner_that_is_asked_to_stop_leaves_nothing_in_doubt() {
+    const TERM: Duration = Duration::from_secs(6);
+    let discord = Discord::start(&["say slow", "say b"]).await;
+    let marks = tempfile::tempdir().expect("directory");
+    let worker = worker(&discord, &marks);
+    let mut plot = MemoryPlot::new();
+    let lease = MemoryLease::new();
+    let sending = async {
+        while discord.received().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let kept = keep(&mut plot, &worker, lease.clone(), TERM, sending);
+    let stopped = timeout(LIMIT, kept).await.expect("in time");
+    assert_eq!(stopped, Stopped::Asked);
+    assert_eq!(bot(&marks), Bot::Gone, "killed with its runner");
+    let freed = lease.clone().hold(Holder::random(), TERM);
+    assert_eq!(freed, Ok(Held::ByCaller), "the lease is free at once");
+
+    // The next one would stop if it did not know whether the answer was sent.
+    run_until(&mut plot, &worker, &discord, 2).await;
+    assert_eq!(discord.received(), ["slow", "b"], "once each");
 }

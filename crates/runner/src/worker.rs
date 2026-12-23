@@ -1,6 +1,7 @@
 //! Starts the program again and again.
 
 use std::fmt;
+use std::future::pending;
 use std::time::Duration;
 
 use lenticel_core::{
@@ -201,6 +202,8 @@ impl fmt::Debug for DiscordWorker {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stopped {
+    /// It was asked to.
+    Asked,
     /// Another runner owns the Plot now.
     Superseded,
     /// Discord refuses the bot, with this close code.
@@ -214,6 +217,22 @@ pub enum Stopped {
     /// The settings or the saved session cannot be used.
     Unusable(String),
 }
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Asked => f.write_str("the runner was asked to stop"),
+            Self::Superseded => f.write_str("another runner owns the Plot now"),
+            Self::Refused(code) => write!(f, "Discord refuses the bot (close code {code})"),
+            Self::Quarantined(turn) => write!(f, "the event of {turn} failed too often"),
+            Self::Ambiguous(slot) => write!(f, "it is unknown whether this was sent: {slot}"),
+            Self::Plot(error) => write!(f, "cannot claim the Plot: {error}"),
+            Self::Unusable(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 impl From<DestinationError> for Stopped {
     fn from(error: DestinationError) -> Self {
@@ -240,6 +259,16 @@ impl From<Option<SessionStopped>> for Stopped {
 ///
 /// Calls to `store` block, so it should answer quickly.
 pub async fn run(store: &mut impl PlotStore, worker: &DiscordWorker) -> Stopped {
+    run_until(store, worker, &mut pending()).await
+}
+
+/// [`run`], or until `asked` is over. The answers to requests on their way are kept then, so that
+/// the next runner need not send those again.
+pub(crate) async fn run_until(
+    store: &mut impl PlotStore,
+    worker: &DiscordWorker,
+    asked: &mut (impl Future<Output = ()> + Unpin),
+) -> Stopped {
     let mut source = Source::new(worker.token.clone(), worker.gateway_url.clone());
     let mut pause = FIRST_PAUSE;
     loop {
@@ -248,7 +277,9 @@ pub async fn run(store: &mut impl PlotStore, worker: &DiscordWorker) -> Stopped 
             Err(error) => return Stopped::Plot(error),
         };
         let before = snapshot.input_pos();
-        let (position, death) = Life::new(worker, snapshot).run(store, &mut source).await;
+        let (position, death) = Life::new(worker, snapshot)
+            .run(store, &mut source, asked)
+            .await;
         match death {
             Death::Final(stopped) => return stopped,
             Death::Restart(reason) => tracing::warn!(%reason, "starting the program again"),
@@ -258,6 +289,9 @@ pub async fn run(store: &mut impl PlotStore, worker: &DiscordWorker) -> Stopped 
         } else {
             pause.saturating_mul(2).min(LONGEST_PAUSE)
         };
-        sleep(pause).await;
+        tokio::select! {
+            () = sleep(pause) => {}
+            () = &mut *asked => return Stopped::Asked,
+        }
     }
 }

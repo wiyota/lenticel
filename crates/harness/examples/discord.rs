@@ -5,12 +5,10 @@
 
 use std::env;
 use std::error::Error;
-use std::ffi::OsString;
-use std::path::Path;
 
 use lenticel_core::AmbiguousPolicy;
 use lenticel_harness::RemotePlot;
-use lenticel_runner::{DiscordWorker, FailedEvent, Program, run};
+use lenticel_runner::{DiscordWorker, FailedEvent, Hooks, Program, run};
 use tracing_subscriber::filter::LevelFilter;
 
 #[tokio::main]
@@ -24,13 +22,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let (Some(socket), Some(token), Some(command)) = (args.next(), args.next(), args.next()) else {
         return Err("usage: discord <socket> <token file> <command> [arguments]".into());
     };
-    let hooks = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks");
-    let mut preload = OsString::from("--require ");
-    preload.push(hooks.join("node/preload.cjs"));
+    let hooks = Hooks::unpack(&env::temp_dir().join("lenticel-hooks"))?;
     let program = args
         .fold(Program::new(command), Program::arg)
-        .env("NODE_OPTIONS", preload)
-        .env("PYTHONPATH", hooks.join("python"));
+        .hooked(&hooks)?;
     let mut worker = DiscordWorker::new(program, std::fs::read_to_string(token)?.trim())
         .on_ambiguity(AmbiguousPolicy::RetrySend)
         // Many kills can hit the same event.
