@@ -7,6 +7,7 @@ use crate::fence::TurnId;
 
 /// Zero-based occurrence ordinal among identical [`EffectKey`] requests within one turn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EffectOccurrence(u32);
 
 impl EffectOccurrence {
@@ -43,6 +44,7 @@ impl fmt::Display for EffectOccurrence {
 
 /// Canonical fingerprint of an outbound request used to match reruns against the journal.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EffectKey {
     method: String,
     uri: String,
@@ -87,6 +89,7 @@ impl fmt::Display for EffectKey {
 
 /// Composite address of one outbound effect inside the Plot journal.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EffectSlot {
     turn: TurnId,
     key: EffectKey,
@@ -131,6 +134,7 @@ impl fmt::Display for EffectSlot {
 
 /// HTTP response captured by the Effect port and returned verbatim on replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RecordedResponse {
     status: u16,
     headers: Vec<(String, Vec<u8>)>,
@@ -170,6 +174,7 @@ impl RecordedResponse {
 /// Category of transport or policy failure recorded when an outbound call fails and returns to the guest.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FailureKind {
     /// Destination forbidden by policy or Connection refused before bytes were accepted.
     Refused,
@@ -188,6 +193,7 @@ pub enum FailureKind {
 /// ambiguous on a later rerun.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RecordedOutcome {
     /// Upstream returned a complete HTTP response (persisted after clean stream EOF).
     Response(RecordedResponse),
@@ -203,6 +209,7 @@ pub enum RecordedOutcome {
 /// Durable journal entry for a single [`EffectSlot`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EffectRecord {
     /// Persisted before bytes were transmitted; runner crashed before recording an outcome.
     InFlight,
@@ -216,6 +223,7 @@ pub enum EffectRecord {
 /// Result of [`crate::PlotStore::record_intent`], distinguishing a fresh slot from an existing record.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum IntentOutcome {
     /// Slot did not exist and `InFlight` was newly persisted; caller may transmit.
     RecordedNew,

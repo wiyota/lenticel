@@ -6,6 +6,7 @@ use std::fmt;
 /// Failures when applying an integer counter update (`INCR` / `INCRBY`) inside a [`Draft`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DraftArithError {
     /// Existing value is not a valid base-10 signed 64-bit integer.
     NotAnInteger,
@@ -27,6 +28,7 @@ impl std::error::Error for DraftArithError {}
 /// Lifetime policy attached to a key-value write (`SET EX` / `PX` / `KEEPTTL` / `INCR`).
 #[non_exhaustive]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum KeyExpiry {
     /// Key has no expiration deadline (clears any prior TTL, as Redis `SET` without `KEEPTTL` does).
     #[default]
@@ -43,6 +45,7 @@ pub enum KeyExpiry {
 /// Owned key-value mutation applied to a Plot.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum WriteOp {
     /// Sets `key` to `value` with `expiry`.
     Put {
@@ -122,6 +125,7 @@ pub enum DraftEntry<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 enum Staged {
     Put { value: Vec<u8>, expiry: KeyExpiry },
     Deleted,
@@ -129,6 +133,7 @@ enum Staged {
 
 /// Uncommitted key-value mutations buffered while a turn is open.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Draft {
     entries: BTreeMap<Vec<u8>, Staged>,
 }

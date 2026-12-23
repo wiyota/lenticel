@@ -1,0 +1,28 @@
+[package]
+name = "lenticel-harness"
+description = "Out-of-process MemoryPlot store and chaos runner for Lenticel's falsification experiments."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[[bin]]
+name = "lenticel-plotd"
+path = "src/main.rs"
+
+[dependencies]
+lenticel-core = { workspace = true, features = ["serde"] }
+postcard.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

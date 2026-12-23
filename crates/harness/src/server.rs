@@ -1,0 +1,123 @@
+//! Daemon side: one Plot shared by every runner that connects.
+
+use std::io;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+
+use lenticel_core::{MemoryPlot, PlotError, PlotStore, TurnCommit};
+use serde::Serialize;
+
+use crate::wire::{Request, receive, send};
+
+/// Serves `store` to every connection on `listener`, one thread each.
+///
+/// Connections are not exclusive: a paused runner and its successor both stay
+/// connected, and only the Plot's [`lenticel_core::Generation`] decides who may
+/// write. Each call runs to completion under one lock, so a runner killed in
+/// the middle of a call leaves it either applied in full or never received.
+///
+/// # Errors
+///
+/// Returns the error that stopped `listener` from accepting connections.
+pub fn serve(listener: &UnixListener, store: MemoryPlot) -> io::Result<()> {
+    let plot = Arc::new(Mutex::new(store));
+    loop {
+        let (stream, _) = listener.accept()?;
+        let shared = Arc::clone(&plot);
+        // A connection ends when its runner dies; that is the experiment, not a failure.
+        let _detached = thread::spawn(move || serve_connection(&stream, &shared));
+    }
+}
+
+fn serve_connection(stream: &UnixStream, plot: &Mutex<MemoryPlot>) -> io::Result<()> {
+    loop {
+        let request = receive(stream)?;
+        answer(stream, plot, request)?;
+    }
+}
+
+fn answer(stream: &UnixStream, plot: &Mutex<MemoryPlot>, request: Request) -> io::Result<()> {
+    match request {
+        Request::Claim => reply(stream, plot, PlotStore::claim),
+        Request::VerifyGeneration(generation) => {
+            reply(stream, plot, |store| store.verify_generation(generation))
+        }
+        Request::OpenTurn {
+            generation,
+            expected_pos,
+            trigger,
+        } => reply(stream, plot, |store| {
+            store.open_turn(generation, expected_pos, trigger)
+        }),
+        Request::SaveSessionBootstrap {
+            generation,
+            bootstrap,
+        } => reply(stream, plot, |store| {
+            store.save_session_bootstrap(generation, &bootstrap)
+        }),
+        Request::AdvanceLevel0Cursor {
+            generation,
+            advance,
+            cursor,
+        } => reply(stream, plot, |store| {
+            advance
+                .checked()
+                .and_then(|advance| store.advance_level0_cursor(generation, advance, &cursor))
+        }),
+        Request::Read(key) => reply(stream, plot, |store| store.read(&key)),
+        Request::RecordIntent { generation, slot } => {
+            reply(stream, plot, |store| store.record_intent(generation, slot))
+        }
+        Request::PrepareAmbiguousRetry { generation, slot } => reply(stream, plot, |store| {
+            store.prepare_ambiguous_retry(generation, &slot)
+        }),
+        Request::RecordOutcome {
+            generation,
+            slot,
+            outcome,
+        } => reply(stream, plot, |store| {
+            store.record_outcome(generation, &slot, outcome)
+        }),
+        Request::CommitTurn {
+            generation,
+            turn,
+            advance,
+            origin,
+            consumed,
+            draft,
+        } => reply(stream, plot, |store| {
+            advance.checked().and_then(|advance| {
+                let commit = TurnCommit::new(generation, turn, advance, origin.borrowed(), &draft)
+                    .with_consumed(&consumed);
+                store.commit_turn(&commit)
+            })
+        }),
+        Request::SkipPoisonTurn {
+            generation,
+            turn,
+            advance,
+            origin,
+        } => reply(stream, plot, |store| {
+            advance.checked().and_then(|advance| {
+                store.skip_poison_turn(generation, turn, advance, origin.borrowed())
+            })
+        }),
+        Request::ExecuteFenced {
+            generation,
+            command,
+        } => reply(stream, plot, |store| {
+            store.execute_fenced(generation, &command)
+        }),
+    }
+}
+
+/// Runs one store call under the lock and sends its result after releasing it.
+fn reply<T: Serialize>(
+    stream: &UnixStream,
+    plot: &Mutex<MemoryPlot>,
+    call: impl FnOnce(&mut MemoryPlot) -> Result<T, PlotError>,
+) -> io::Result<()> {
+    let result = call(&mut plot.lock().unwrap_or_else(PoisonError::into_inner));
+    send(stream, &result)
+}

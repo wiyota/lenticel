@@ -35,6 +35,9 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   `KeyExpiry`, `Draft`, `RecordedOutcome`, `EffectRecord`, `IntentOutcome`,
   `ReplayDecision`, `FencedCommand`, `TurnCommit`, `PlotStore`) and the
   reference in-memory `MemoryPlot`.
+- [`crates/harness`](crates/harness): Test bench for the falsification
+  experiments. `lenticel-plotd` keeps a `MemoryPlot` in its own process, so it
+  outlives runners killed by an experiment.
 - [`specs/lenticel.qnt`](specs/lenticel.qnt): Formal Quint specification of
   generation fencing, mid-turn effect journaling, and end-of-turn atomic commit,
   paired with [`specs/lenticel_test.qnt`](specs/lenticel_test.qnt).

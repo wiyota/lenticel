@@ -12,6 +12,7 @@ use crate::fence::{Generation, SessionBootstrap, TurnId, TurnOrigin, UpstreamCur
 /// to the dead event; the trigger is what tells the two apart.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TurnTrigger {
     /// Upstream session event, named by the cursor of the event itself (the first one of a batch).
     Upstream(UpstreamCursor),
@@ -38,6 +39,7 @@ impl TurnTrigger {
 
 /// Durable record of the turn holding `input_pos + 1`, kept until it commits, is skipped or is abandoned.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OpenTurn {
     turn: TurnId,
     trigger: TurnTrigger,
@@ -106,6 +108,7 @@ impl OpenTurn {
 
 /// Result of [`crate::PlotStore::open_turn`]: the only valid source of a turn's prior effects.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OpenedTurn {
     current: OpenTurn,
     prior_effects: BTreeMap<(EffectKey, EffectOccurrence), EffectRecord>,

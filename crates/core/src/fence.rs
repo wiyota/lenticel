@@ -31,6 +31,7 @@ impl std::error::Error for TurnOverflow {}
 
 /// Monotonic fencing token identifying a single container instance owning a Plot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Generation(NonZeroU64);
 
 impl Generation {
@@ -79,6 +80,7 @@ impl fmt::Display for Generation {
 
 /// Monotonic logical cursor over events committed by Lenticel's Connection port.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InputPos(u64);
 
 impl InputPos {
@@ -115,6 +117,7 @@ impl fmt::Display for InputPos {
 
 /// Identifier of one recovery turn (an inbound event and everything it causes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TurnId(NonZeroU64);
 
 impl TurnId {
@@ -181,6 +184,7 @@ impl fmt::Display for TurnId {
 /// runner resumes from `initial_cursor` rather than losing queued events or
 /// sending a stale cursor from an earlier epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionBootstrap {
     session_epoch: u64,
     upstream_session_id: Vec<u8>,
@@ -232,6 +236,7 @@ impl SessionBootstrap {
 
 /// Upstream resume position of a committed event, tagged with its `session_epoch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UpstreamCursor {
     session_epoch: u64,
     cursor: Vec<u8>,
