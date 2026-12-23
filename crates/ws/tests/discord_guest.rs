@@ -1,21 +1,51 @@
-//! What a container sees when it connects to [`GuestLink`] instead of Discord.
+//! What a container sees when it connects to Lenticel instead of Discord.
 
 #![cfg(test)]
 
-use lenticel_ws::discord::{Action, GuestAction, GuestLink, Identity, Link, LinkError};
+use futures_util::{SinkExt as _, StreamExt as _};
+use lenticel_ws::discord::{
+    Action, GuestConnection, GuestEvent, GuestListener, Identity, Link, LinkError,
+};
 use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-const LOCAL: &str = "ws://127.0.0.1:9000";
+const PUBLIC: &str = "ws://gateway.lenticel";
 
-fn read(frame: &str) -> Value {
-    serde_json::from_str(frame).expect("JSON")
+struct Container(WebSocketStream<MaybeTlsStream<TcpStream>>);
+
+impl Container {
+    async fn send(&mut self, frame: &Value) {
+        let sent = self.0.send(Message::text(frame.to_string())).await;
+        sent.expect("send");
+    }
+
+    async fn read(&mut self) -> Value {
+        let message = self.0.next().await.expect("open").expect("a frame");
+        serde_json::from_str(message.to_text().expect("text")).expect("JSON")
+    }
 }
 
-#[test]
-fn a_container_starts_from_ready_and_the_guilds_with_the_local_address() {
-    let identity = Identity::new("real", "{}").expect("identity");
-    let mut link = Link::new(identity);
-    let guest = GuestLink::new(LOCAL);
+async fn connected() -> (Container, GuestConnection) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("ws://{}/", listener.local_addr().expect("address"));
+    let listener = GuestListener::new(listener, PUBLIC);
+    // Something that is not a WebSocket client does not keep the container out.
+    drop(TcpStream::connect(url.trim_start_matches("ws://").trim_end_matches('/')).await);
+    let (container, guest) = tokio::join!(connect_async(url), listener.accept());
+    let mut guest = guest.expect("accept");
+    let mut container = Container(container.expect("connect").0);
+    guest.flush().await.expect("hello");
+    let hello = container.read().await;
+    assert_eq!(hello.pointer("/op"), Some(&json!(10)), "Hello comes first");
+    (container, guest)
+}
+
+#[tokio::test]
+async fn a_container_starts_from_ready_and_the_guilds_with_the_local_address() {
+    let (mut container, mut guest) = connected().await;
+    let mut link = Link::new(Identity::new("real", "{}").expect("identity"));
     assert_eq!(
         guest.start(link.bootstrap_frames()),
         Err(LinkError::NoSession),
@@ -26,43 +56,46 @@ fn a_container_starts_from_ready_and_the_guilds_with_the_local_address() {
         "session_id": "a", "resume_gateway_url": "wss://discord", "guilds": [{"id": "g"}],
         "user": {"id": "1"},
     }});
-    let guild = json!({"op": 0, "t": "GUILD_CREATE", "s": 2, "d": {"id": "g"}}).to_string();
+    let guild = json!({"op": 0, "t": "GUILD_CREATE", "s": 2, "d": {"id": "g"}});
     let _saved = link.receive(&ready.to_string()).expect("READY");
-    let actions = link.receive(&guild).expect("guild");
+    let actions = link.receive(&guild.to_string()).expect("guild");
     assert_eq!(
         actions.last(),
-        Some(&Action::Show(guild.clone())),
+        Some(&Action::Show(guild.to_string())),
         "a container that is already running sees the guild too"
     );
 
-    let frames = guest.start(link.bootstrap_frames()).expect("start");
-    *ready.pointer_mut("/d/resume_gateway_url").expect("address") = json!(LOCAL);
-    let frames: Vec<Value> = frames.iter().map(|frame| read(frame)).collect();
-    assert_eq!(frames, [ready, read(&guild)], "opening frames");
+    guest.start(link.bootstrap_frames()).expect("start");
+    let event = json!({"op": 0, "t": "MESSAGE_CREATE", "s": 3, "d": {}});
+    guest.push(event.to_string());
+    guest.flush().await.expect("send");
+    *ready.pointer_mut("/d/resume_gateway_url").expect("address") = json!(PUBLIC);
+    for wanted in [ready, guild, event] {
+        assert_eq!(container.read().await, wanted, "frames in order");
+    }
 }
 
-#[test]
-fn the_containers_connection_is_answered_without_discord() {
-    let guest = GuestLink::new(LOCAL);
-    let hello = read(&guest.greet().expect("hello"));
-    assert_eq!(hello.pointer("/op"), Some(&json!(10)), "Hello comes first");
+#[tokio::test]
+async fn the_containers_connection_is_answered_without_discord() {
+    let (mut container, mut guest) = connected().await;
+    container.send(&json!({"op": 1, "d": 5})).await;
+    container.send(&json!({"op": 6, "d": {}})).await;
+    container.send(&json!({"op": 2, "d": {"intents": 1}})).await;
+    let presence = json!({"op": 3, "d": {"status": "idle"}});
+    container.send(&presence).await;
 
-    for (frame, answer) in [
-        (json!({"op": 1, "d": 5}), json!({"op": 11, "d": null})),
-        (json!({"op": 6, "d": {}}), json!({"op": 9, "d": false})),
-    ] {
-        let action = guest.receive(&frame.to_string()).expect("known frame");
-        let GuestAction::Send(sent) = action else {
-            panic!("unexpected {action:?}");
-        };
-        assert_eq!(read(&sent), answer, "answer to {frame}");
+    let identified = GuestEvent::Identified(r#"{"intents":1}"#.to_owned());
+    assert_eq!(guest.next().await, Some(identified), "identify");
+    let forwarded = GuestEvent::Forward(presence.to_string());
+    assert_eq!(guest.next().await, Some(forwarded), "for Discord");
+    guest.reset().expect("encode");
+    guest.flush().await.expect("send");
+
+    let lost = json!({"op": 9, "d": false});
+    for wanted in [json!({"op": 11, "d": null}), lost.clone(), lost] {
+        assert_eq!(container.read().await, wanted, "answers in order");
     }
 
-    let identify = guest.receive(r#"{"op":2,"d":{"intents":1}}"#);
-    let data = r#"{"intents":1}"#.to_owned();
-    assert_eq!(identify, Ok(GuestAction::Identified(data)), "identify");
-
-    let presence = r#"{"op":3,"d":{"status":"idle"}}"#;
-    let forwarded = GuestAction::Forward(presence.to_owned());
-    assert_eq!(guest.receive(presence), Ok(forwarded), "presence");
+    drop(container);
+    assert_eq!(guest.next().await, None, "gone");
 }
