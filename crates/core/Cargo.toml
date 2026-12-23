@@ -10,5 +10,12 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# Serialized forms for a `PlotStore` that crosses a process boundary (`lenticel-harness`).
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
 [lints]
 workspace = true

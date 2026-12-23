@@ -15,7 +15,11 @@ keywords = ["durable-execution", "containers", "fencing", "proxy", "database"]
 categories = ["network-programming", "database"]
 
 [workspace.dependencies]
-lenticel-core = { path = "crates/core" }
+lenticel-core = { path = "crates/core", version = "0.0.1" }
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+proptest = "1.7"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.20"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

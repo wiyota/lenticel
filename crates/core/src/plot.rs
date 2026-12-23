@@ -13,6 +13,7 @@ use crate::turn::{OpenTurn, OpenedTurn, TurnTrigger};
 /// Atomic Level-0 command executed on the Plot behind the [`Generation`] fence.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FencedCommand {
     /// Key-value put (with [`crate::KeyExpiry`]) or delete.
     Write(WriteOp),
@@ -36,6 +37,7 @@ pub enum FencedCommand {
 /// Result returned by [`PlotStore::execute_fenced`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FencedReply {
     /// Mutation applied with no scalar return value.
     Applied,
@@ -49,6 +51,7 @@ pub enum FencedReply {
 
 /// Durable boundary state returned when a new worker container claims a Plot.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PlotSnapshot {
     generation: Generation,
     input_pos: InputPos,
@@ -267,6 +270,7 @@ impl<'a> TurnCommit<'a> {
 /// Failures surfaced by [`PlotStore`] operations.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PlotError {
     /// Caller's fencing token no longer owns the Plot; caller MUST fail-stop its container immediately.
     StaleGeneration {
