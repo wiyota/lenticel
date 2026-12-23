@@ -7,18 +7,20 @@ const net = require('node:net');
 const { once } = require('node:events');
 const path = require('node:path');
 const { test } = require('node:test');
+const { promisify } = require('node:util');
 const { setTimeout: sleep } = require('node:timers/promises');
 
+const chance = require('../chance.cjs');
 const { Turns } = require('../turns.cjs');
 
 const turns = new Turns();
 turns.watch(net.Socket);
 
 /** Runs `handler` as if `event` arrived in a turn; resolves to when it was found to be over. */
-async function turn(id, handler) {
+async function turn(id, handler, seed) {
   const socket = { listeners: handler, push(data) { this.listeners(data); } };
   turns.follow(socket);
-  turns.begin(id);
+  turns.begin(id, seed);
   const start = performance.now();
   socket.push('event');
   await new Promise((done) => turns.whenIdle(id, done));
@@ -59,6 +61,20 @@ test('a turn does not wait for a promise that nobody waits for', async () => {
   const took = await turn('6', async () => {
     kept.push(new Promise(() => {}));
     await sleep(10);
+  });
+  assert.ok(took < 100, `${took} ms`);
+});
+
+test('a turn waits for cryptography in the background only', async () => {
+  const crypto = require('node:crypto');
+  let isDone = false;
+  await turn('12', () => {
+    crypto.pbkdf2('a', 'b', 200_000, 64, 'sha512', () => { isDone = true; });
+  });
+  assert.ok(isDone);
+  const took = await turn('13', () => {
+    crypto.pbkdf2Sync('a', 'b', 1, 64, 'sha512');
+    crypto.randomBytes(8);
   });
   assert.ok(took < 100, `${took} ms`);
 });
@@ -131,6 +147,34 @@ async function run(source, env) {
   await once(child, 'close');
   return output.trim();
 }
+
+test('an event draws the same random values again', async () => {
+  const crypto = require('node:crypto');
+  chance.install(() => turns.chance());
+  const values = async () => [
+    Math.random(), crypto.randomInt(1000), crypto.randomInt(5, 7), crypto.randomUUID(),
+    globalThis.crypto.randomUUID(), crypto.randomBytes(5000).toString('hex'),
+    crypto.getRandomValues(new Uint16Array(3)).join(), crypto.randomFillSync(Buffer.alloc(4), 1, 2).join(),
+    (await promisify(crypto.randomBytes)(8)).toString('hex'), await promisify(crypto.randomInt)(10 ** 9),
+  ];
+  const draw = async (id, seed) => {
+    let drawn;
+    await turn(id, async () => {
+      drawn = await values();
+      await sleep(10);
+      drawn.push(Math.random());
+    }, seed);
+    return drawn;
+  };
+  const first = await draw('20', '01'.repeat(32));
+  const others = [await draw('21', '02'.repeat(32)), await draw('22'), await draw('23'), await values()];
+  assert.deepEqual(await draw('24', '01'.repeat(32)), first);
+  for (const other of others) assert.notEqual(other[0], first[0]);
+  assert.equal(new Set(first).size, first.length);
+  assert.match(first[3], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.match(first[7], /^0,\d+,\d+,0$/);
+  await turn('25', () => assert.throws(() => crypto.randomBytes(-1), RangeError), '01'.repeat(32));
+});
 
 test('connections to a routed host reach Lenticel from every client', async () => {
   const server = createServer((request, response) => response.end(`${request.headers.host}${request.url} `));

@@ -12,8 +12,8 @@ LENTICEL_CONTROL="127.0.0.1:9102"
 
 Python loads `sitecustomize.py` from there when it starts. Needs CPython 3.11 to 3.13.
 
-The first three things it does are those of the [Node.js preload](../node/README.md), which also
-describes the control protocol:
+It does the same as the [Node.js preload](../node/README.md), which also describes the control
+protocol:
 
 - **Redirects connections.** The named hosts resolve to loopback addresses, and connections to those
   go to Lenticel. TLS ends there.

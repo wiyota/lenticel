@@ -21,9 +21,9 @@ function attach(address, turns) {
     const lines = (rest + chunk).split('\n');
     rest = lines.pop();
     for (const line of lines) {
-      const [verb, id] = line.split(' ');
+      const [verb, id, seed] = line.split(' ');
       if (verb === 'begin') {
-        turns.begin(id);
+        turns.begin(id, seed);
         socket.write(`begun ${id}\n`);
       } else if (verb === 'wait') {
         turns.whenIdle(id, () => socket.write(`idle ${id}\n`));

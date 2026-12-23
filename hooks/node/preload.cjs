@@ -10,6 +10,7 @@
 
 const { Socket } = require('node:net');
 
+const chance = require('./chance.cjs');
 const { redirect } = require('./redirect.cjs');
 const { Turns } = require('./turns.cjs');
 
@@ -22,5 +23,6 @@ redirect({
   onRoutedSocket: (socket) => turns.route(socket),
 });
 if (process.env.LENTICEL_CONTROL) {
+  chance.install(() => turns.chance());
   require('./control.cjs').attach(process.env.LENTICEL_CONTROL, turns);
 }

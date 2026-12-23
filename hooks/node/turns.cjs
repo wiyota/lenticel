@@ -3,6 +3,7 @@
 
 const { AsyncLocalStorage, createHook, executionAsyncId } = require('node:async_hooks');
 
+const { Chance } = require('./chance.cjs');
 const { ofBackground, ofBackgroundMany } = require('./origin.cjs');
 
 // Work that ends by itself, by the hook that tells its end. Sockets, servers and
@@ -11,6 +12,9 @@ const ENDS_WITH_CALLBACK = new Set([
   'PROMISE', 'Timeout', 'Immediate', 'TickObject', 'Microtask',
   'TCPCONNECTWRAP', 'PIPECONNECTWRAP', 'GETADDRINFOREQWRAP', 'GETNAMEINFOREQWRAP', 'QUERYWRAP',
   'FSREQCALLBACK', 'FSREQPROMISE',
+]);
+/** The same, but only if the program did not wait for the result on the spot. */
+const CRYPTO = new Set([
   'PBKDF2REQUEST', 'KEYPAIRGENREQUEST', 'RANDOMBYTESREQUEST', 'SCRYPTREQUEST', 'SIGNREQUEST',
 ]);
 
@@ -23,7 +27,7 @@ const ENDS_WITH_CALLBACK = new Set([
  */
 function isCounted(type, trigger) {
   if (type === 'PROMISE') return trigger !== executionAsyncId();
-  return type === 'PROCESSWRAP' || ENDS_WITH_CALLBACK.has(type);
+  return type === 'PROCESSWRAP' || ENDS_WITH_CALLBACK.has(type) || CRYPTO.has(type);
 }
 
 /** Node.js reports a cleared timer only when the event loop turns, so a waiting turn turns it. */
@@ -44,8 +48,10 @@ const Part = Object.freeze({
   BACKGROUND: 'background',
 });
 
-function partOf({ type, timer }) {
+function partOf({ type, timer, job }) {
   if (type === 'PROMISE') return Part.WAITING;
+  // Without a callback the job was over at once, but Node.js only tells when it frees it.
+  if (job !== null) return job.deref()?.ondone ? Part.BUSY : Part.BACKGROUND;
   if (timer === null) return Part.BUSY;
   // A timer that repeats or was unref'd is background work.
   if (timer._repeat != null || timer.hasRef?.() === false) return Part.BACKGROUND;
@@ -60,9 +66,13 @@ class Turn {
   #asking = new Set();
   #lastActive = performance.now();
 
-  /** @param {string} id */
-  constructor(id) {
+  /**
+   * @param {string} id
+   * @param {string} [seed]
+   */
+  constructor(id, seed) {
     this.id = id;
+    this.chance = seed && new Chance(seed);
     this.waiter = null;
     this.poll = null;
   }
@@ -122,11 +132,15 @@ class Turns {
         const turn = this.#cause();
         if (!turn || !isCounted(type, trigger)) return;
         this.#owners.set(id, turn);
-        turn.started(id, { type, timer: type === 'Timeout' ? resource : null });
+        turn.started(id, {
+          type,
+          timer: type === 'Timeout' ? resource : null,
+          job: CRYPTO.has(type) ? new WeakRef(resource) : null,
+        });
       },
       after: (id) => {
         const type = this.#owners.get(id)?.typeOf(id);
-        if (ENDS_WITH_CALLBACK.has(type)) finished(id);
+        if (ENDS_WITH_CALLBACK.has(type) || CRYPTO.has(type)) finished(id);
       },
       promiseResolve: finished,
       destroy: finished,
@@ -141,6 +155,11 @@ class Turns {
    */
   #cause() {
     return this.#context.getStore() && this.#current;
+  }
+
+  /** The random values of the turn whose code is running. */
+  chance() {
+    return this.#cause()?.chance;
   }
 
   /** Watches all other connections that the program opens: a request lasts until data comes back. */
@@ -198,8 +217,8 @@ class Turns {
     };
   }
 
-  begin(id) {
-    this.#current = new Turn(id);
+  begin(id, seed) {
+    this.#current = new Turn(id, seed);
   }
 
   /** Calls `done` once all work of the current turn is over. */
