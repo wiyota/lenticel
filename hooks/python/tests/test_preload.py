@@ -91,14 +91,33 @@ async def handle(name):
     await asyncio.sleep(0.05)
     asyncio.create_task(child(name))
     print('handled', name, flush=True)
+async def ask():
+    global answer
+    answer = asyncio.get_running_loop().create_future()
+    print('answered', await answer, flush=True)
+async def fetch(port):
+    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+    writer.write(b'question')
+    print('fetched', (await reader.read(1)).decode(), flush=True)
 async def background():
     while True:
         await asyncio.sleep(0.01)
 async def main():
     keep = asyncio.create_task(background())
-    reader, _ = await asyncio.open_connection('events.example.com', 80)
+    reader, writer = await asyncio.open_connection('events.example.com', 80)
     while line := await reader.readline():
-        if line != b'nothing\\n':
+        if line == b'ask\\n':
+            asyncio.create_task(ask())
+        elif line == b'answer\\n':
+            answer.set_result('it')
+        elif line.startswith(b'fetch '):
+            asyncio.create_task(fetch(int(line.split()[1])))
+        elif line == b'inline\\n':
+            for _ in range(5):
+                await asyncio.sleep(0)
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0)
+        elif line != b'nothing\\n':
             asyncio.create_task(handle(line.decode().strip()))
 asyncio.run(main())
 """,
@@ -132,11 +151,34 @@ asyncio.run(main())
             printed = [self.program.stdout.readline().strip() for _ in range(2)]
             self.assertEqual(printed, [f"handled {name}", f"child {name}"])
         self.assertLess(self.turn("3", "nothing"), 0.05)
+        self.runner.sendall(b"wait 3\n")
+        self.assertEqual(self.reports.readline(), "idle 3\n", "asked again")
 
     def test_the_task_that_reads_events_may_handle_them_itself(self):
         for name in ("1", "2"):
             self.assertGreater(self.turn(name, "inline"), 0.06)
         self.assertLess(self.turn("3", "nothing"), 0.05)
+
+    def test_a_handler_may_wait_for_another_event(self):
+        self.turn("1", "ask")
+        self.turn("2", "answer")
+        self.assertEqual(self.program.stdout.readline(), "answered it\n")
+        self.assertLess(self.turn("3", "nothing"), 0.05)
+
+    def test_a_turn_lasts_until_a_slow_service_answers(self):
+        service, address = listen()
+        self.addCleanup(service.close)
+
+        def answer():
+            connection = service.accept()[0]
+            time.sleep(1.5)
+            connection.sendall(b"!")
+            connection.close()
+
+        threading.Thread(target=answer, daemon=True).start()
+        port = address.rpartition(":")[2]
+        self.assertGreater(self.turn("1", f"fetch {port}"), 1.4)
+        self.assertEqual(self.program.stdout.readline(), "fetched !\n")
 
     def test_the_program_dies_with_the_runner(self):
         self.reports.close()

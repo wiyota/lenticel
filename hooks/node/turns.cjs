@@ -111,7 +111,7 @@ class Turns {
       const { waiter } = turn;
       turn.waiter = null;
       clearInterval(turn.poll);
-      if (this.#current === turn) this.#current = null;
+      // It stays the current turn: the runner may still wait for one of its requests.
       waiter();
     }));
   }
