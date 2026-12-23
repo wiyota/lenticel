@@ -9,7 +9,10 @@
 //! the last event that *committed*, so Discord sends the queued ones again.
 
 mod frame;
+mod guest;
 mod session;
+
+pub use guest::{GuestAction, GuestLink};
 
 use std::fmt;
 
@@ -79,6 +82,8 @@ pub enum Action {
     },
     /// [`Link::bootstrap`] changed: save it before delivering any later [`Action::Deliver`].
     SaveSession(SessionChange),
+    /// Pass this bootstrap frame to a container that already got the earlier ones. Not a turn.
+    Show(String),
     /// Queue this event; it becomes one turn.
     Deliver(Event),
     /// Discord has sent everything that was missed.
@@ -301,7 +306,10 @@ impl Link {
             return Ok(Vec::new());
         }
         Ok(match session.absorb(dispatch, text)? {
-            session::Absorbed::New => vec![Action::SaveSession(SessionChange::Grew)],
+            session::Absorbed::New => vec![
+                Action::SaveSession(SessionChange::Grew),
+                Action::Show(text.to_owned()),
+            ],
             session::Absorbed::Known => Vec::new(),
             session::Absorbed::No => vec![Action::Deliver(Event {
                 seq: dispatch.seq(),

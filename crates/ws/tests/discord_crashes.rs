@@ -176,7 +176,7 @@ impl Runner {
                 Action::SaveSession(change) => self.save(change, plot),
                 Action::Deliver(event) => self.queue.push_back((self.epoch, event)),
                 Action::Reconnect { .. } => gateway.hello(),
-                Action::StartHeartbeat { .. } | Action::CaughtUp => {}
+                Action::StartHeartbeat { .. } | Action::CaughtUp | Action::Show(_) => {}
                 other => panic!("unknown action {other:?}"),
             }
         }

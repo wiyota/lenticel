@@ -33,7 +33,7 @@ struct Envelope<'a> {
     t: Option<std::borrow::Cow<'a, str>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Hello {
     heartbeat_interval: u64,
 }
@@ -103,6 +103,57 @@ impl Dispatch<'_> {
     }
 }
 
+/// A frame from the container, by who answers it.
+#[derive(Debug)]
+pub(super) enum GuestFrame<'a> {
+    Heartbeat,
+    Identify(&'a str),
+    Resume,
+    /// Presence, voice state, member requests and the like: for Discord itself.
+    Command,
+}
+
+impl<'a> GuestFrame<'a> {
+    pub(super) fn read(text: &'a str) -> Result<Self, LinkError> {
+        let envelope: Envelope<'a> = serde_json::from_str(text).map_err(malformed)?;
+        Ok(match envelope.op {
+            1 => Self::Heartbeat,
+            2 => Self::Identify(envelope.d.map_or("null", RawValue::get)),
+            6 => Self::Resume,
+            _ => Self::Command,
+        })
+    }
+}
+
+/// A frame to the container that Lenticel writes itself.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ToGuest {
+    Hello { interval_ms: u64 },
+    HeartbeatAck,
+    SessionLost,
+}
+
+impl ToGuest {
+    pub(super) fn write(self) -> Result<String, LinkError> {
+        match self {
+            Self::Hello { interval_ms } => write(&Out {
+                op: 10,
+                d: Hello {
+                    heartbeat_interval: interval_ms,
+                },
+            }),
+            Self::HeartbeatAck => write(&Out { op: 11, d: () }),
+            Self::SessionLost => write(&Out { op: 9, d: false }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Out<T> {
+    op: u8,
+    d: T,
+}
+
 /// A frame to Discord.
 #[derive(Debug)]
 pub(super) enum Outgoing<'a> {
@@ -117,11 +168,6 @@ pub(super) enum Outgoing<'a> {
 
 impl Outgoing<'_> {
     pub(super) fn write(&self) -> Result<String, LinkError> {
-        #[derive(Serialize)]
-        struct Out<T> {
-            op: u8,
-            d: T,
-        }
         #[derive(Serialize)]
         struct Resume<'a> {
             token: &'a str,
