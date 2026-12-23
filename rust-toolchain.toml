@@ -1,0 +1,5 @@
+# Pinned to match Oleaph so lints and builds behave identically.
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

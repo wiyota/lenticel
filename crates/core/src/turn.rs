@@ -1,0 +1,153 @@
+//! Durable identity of an open turn: which event holds the position after the committed one.
+
+use std::collections::BTreeMap;
+
+use crate::effect::{EffectKey, EffectOccurrence, EffectRecord};
+use crate::fence::{Generation, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
+
+/// Identity of the event that opens a turn.
+///
+/// A [`TurnId`] is only a position. If the event at that position dies and
+/// another one takes its place, the effect journal and the attempt count belong
+/// to the dead event; the trigger is what tells the two apart.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnTrigger {
+    /// Upstream session event, named by the cursor of the event itself (the first one of a batch).
+    Upstream(UpstreamCursor),
+    /// Internal trigger (timer firing, webhook request), named by an id unique to that occurrence.
+    ///
+    /// The id MUST NOT repeat across firings: a timer uses its schedule time or
+    /// a fresh random id, a webhook its delivery id.
+    Internal(Vec<u8>),
+}
+
+impl TurnTrigger {
+    /// Whether a commit or skip declaring `origin` can end a turn opened by this trigger.
+    pub(crate) const fn matches_origin(&self, origin: TurnOrigin<'_>) -> bool {
+        match (self, origin) {
+            (Self::Upstream(event), TurnOrigin::Upstream(cursor)) => {
+                event.session_epoch() == cursor.session_epoch()
+            }
+            (Self::Internal(_), TurnOrigin::Internal) => true,
+            (Self::Upstream(_), TurnOrigin::Internal)
+            | (Self::Internal(_), TurnOrigin::Upstream(_)) => false,
+        }
+    }
+}
+
+/// Durable record of the turn holding `input_pos + 1`, kept until it commits, is skipped or is abandoned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTurn {
+    turn: TurnId,
+    trigger: TurnTrigger,
+    opened_by: Generation,
+    attempts: u32,
+}
+
+impl OpenTurn {
+    /// Records that `opened_by` is delivering `trigger` as `turn` for the `attempts`-th time.
+    #[must_use]
+    pub const fn new(
+        turn: TurnId,
+        trigger: TurnTrigger,
+        opened_by: Generation,
+        attempts: u32,
+    ) -> Self {
+        Self {
+            turn,
+            trigger,
+            opened_by,
+            attempts,
+        }
+    }
+
+    /// Position-derived identifier of the turn.
+    #[must_use]
+    pub const fn turn(&self) -> TurnId {
+        self.turn
+    }
+
+    /// Event the turn belongs to.
+    #[must_use]
+    pub const fn trigger(&self) -> &TurnTrigger {
+        &self.trigger
+    }
+
+    /// Generation that last delivered the event.
+    #[must_use]
+    pub const fn opened_by(&self) -> Generation {
+        self.opened_by
+    }
+
+    /// Delivery attempts started for this event, the current one included.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Whether another event may take this turn's position without losing or repeating anything
+    /// that can still come back.
+    ///
+    /// The container that ran the turn must be gone (`generation` is newer), and
+    /// nothing may redeliver the event: an internal trigger is never redelivered,
+    /// an upstream event only within its own `session_epoch`.
+    #[must_use]
+    pub fn is_abandoned(&self, generation: Generation, session: Option<&SessionBootstrap>) -> bool {
+        self.opened_by < generation
+            && match &self.trigger {
+                TurnTrigger::Internal(_) => true,
+                TurnTrigger::Upstream(event) => {
+                    session.is_some_and(|active| active.session_epoch() != event.session_epoch())
+                }
+            }
+    }
+}
+
+/// Result of [`crate::PlotStore::open_turn`]: the only valid source of a turn's prior effects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedTurn {
+    current: OpenTurn,
+    prior_effects: BTreeMap<(EffectKey, EffectOccurrence), EffectRecord>,
+    abandoned: Option<OpenTurn>,
+}
+
+impl OpenedTurn {
+    /// Builds the view of a freshly opened turn.
+    #[must_use]
+    pub const fn new(
+        current: OpenTurn,
+        prior_effects: BTreeMap<(EffectKey, EffectOccurrence), EffectRecord>,
+        abandoned: Option<OpenTurn>,
+    ) -> Self {
+        Self {
+            current,
+            prior_effects,
+            abandoned,
+        }
+    }
+
+    /// Identifier to address this turn's effects and commit with.
+    #[must_use]
+    pub const fn turn(&self) -> TurnId {
+        self.current.turn()
+    }
+
+    /// Delivery attempts of this event, this one included; above the limit the event MUST NOT be delivered.
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.current.attempts()
+    }
+
+    /// Effects journaled by earlier attempts of the SAME event, for [`crate::decide_turn_replay`].
+    #[must_use]
+    pub const fn prior_effects(&self) -> &BTreeMap<(EffectKey, EffectOccurrence), EffectRecord> {
+        &self.prior_effects
+    }
+
+    /// Dead turn whose journal was discarded to make room for this one, to be reported in an audit event.
+    #[must_use]
+    pub const fn abandoned(&self) -> Option<&OpenTurn> {
+        self.abandoned.as_ref()
+    }
+}

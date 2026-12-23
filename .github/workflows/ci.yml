@@ -1,0 +1,57 @@
+name: CI
+
+# The gate in CLAUDE.md. The long random search runs on main only, to keep pull requests short.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml is the only toolchain definition.
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+  quint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install quint
+        run: npm install --global @informalsystems/quint@0.35.0
+      - name: Typecheck
+        run: quint typecheck specs/lenticel.qnt
+      - name: Scenarios
+        run: quint test --backend typescript specs/lenticel_test.qnt
+      - name: Random traces
+        env:
+          SAMPLES: ${{ github.event_name == 'pull_request' && 500 || 2000 }}
+        run: quint run --backend typescript --max-samples "$SAMPLES" --max-steps 30 --invariant safety specs/lenticel.qnt

@@ -1,0 +1,33 @@
+//! Core state machine and storage boundary for Lenticel.
+//!
+//! Lenticel makes an unmodified container's boundary durable rather than
+//! replicating its heap. Each container start claims a fresh monotonic
+//! [`Generation`], durably opens one inbound event at a time as a turn
+//! ([`TurnId`], [`TurnTrigger`]) before delivering it, stages database mutations in a
+//! private [`Draft`], journals outbound requests by canonical fingerprint and
+//! occurrence as [`EffectRecord`]s, and commits
+//! `(draft, expected_pos -> next_pos, TurnOrigin)` atomically through
+//! [`PlotStore`].
+
+mod draft;
+mod effect;
+mod fence;
+mod memory;
+mod plot;
+mod turn;
+
+pub use draft::{Draft, DraftArithError, DraftEntry, KeyExpiry, WriteOp, WriteOpRef};
+pub use effect::{
+    AmbiguousPolicy, EffectKey, EffectOccurrence, EffectRecord, EffectSlot, FailureKind,
+    IntentOutcome, MismatchPolicy, RecordedOutcome, RecordedResponse, ReplayDecision,
+    decide_turn_replay,
+};
+pub use fence::{
+    Generation, GenerationOverflow, InputPos, ResumePoint, SessionBootstrap, TurnId, TurnOrigin,
+    TurnOverflow, UpstreamCursor,
+};
+pub use memory::MemoryPlot;
+pub use plot::{
+    CursorAdvance, FencedCommand, FencedReply, PlotError, PlotSnapshot, PlotStore, TurnCommit,
+};
+pub use turn::{OpenTurn, OpenedTurn, TurnTrigger};

@@ -1,0 +1,45 @@
+# Lenticel
+
+Durable boundary runtime for unmodified long-lived programs.
+
+A lenticel is a pore in the bark of a tree: a small opening through which the living
+inside exchanges with the outside. Lenticel gives a container three of them.
+
+Lenticel wraps an ordinary container as a disposable process and owns the three
+edges where it meets the outside world:
+
+- **Connection port**: holds external sessions (such as outbound WebSockets),
+  heartbeats and resume positions outside the guest process, synthesizing
+  session bootstrap state on restart and delivering events as turns.
+- **Data port**: serves local data protocols (such as RESP) while wrapping keys
+  into a single indivisible Plot, fencing every write by monotonic `Generation`,
+  and buffering per-turn mutations in a private `Draft` until the turn commits
+  atomically with its input position.
+- **Effect port**: proxies outbound requests, injecting secrets outside the
+  container, recording intent before transmission and responses on return, and
+  replaying recorded responses when an unfinished turn reruns after a crash.
+
+ Lenticel does not depend on a specific database. Any engine capable of
+single-partition conditional atomic writes can implement
+`lenticel_core::PlotStore`. OleaphDB implements `PlotStore` in one round trip
+without core storage changes via hash-tagged Plots and `Guarded::add_within`,
+and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
+
+## Repository layout
+
+- [`DESIGN.md`](DESIGN.md): Architecture, rulings on open research questions,
+  storage and wire contracts, falsification experiments, and implementation
+  roadmap.
+- [`crates/core`](crates/core): Core domain model (`Generation`, `TurnId`,
+  `TurnTrigger`, `OpenTurn`, `InputPos`, `SessionBootstrap`, `UpstreamCursor`, `ResumePoint`, `TurnOrigin`,
+  `KeyExpiry`, `Draft`, `RecordedOutcome`, `EffectRecord`, `IntentOutcome`,
+  `ReplayDecision`, `FencedCommand`, `TurnCommit`, `PlotStore`) and the
+  reference in-memory `MemoryPlot`.
+- [`specs/lenticel.qnt`](specs/lenticel.qnt): Formal Quint specification of
+  generation fencing, mid-turn effect journaling, and end-of-turn atomic commit,
+  paired with [`specs/lenticel_test.qnt`](specs/lenticel_test.qnt).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

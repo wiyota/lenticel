@@ -1,0 +1,374 @@
+# Lenticel: Architecture, Formal Foundations, and Implementer's Guide
+
+**Status:** Foundational Design & Reference Specification (v0.5 — Milestone-1 baseline)  
+**Target Audience:** Systems implementers and researchers working on Lenticel and OleaphDB
+
+---
+
+## 1. Purpose and Core Thesis
+
+Developers want to run existing long-lived, stateful-client programs—chat bots (`discord.js`, `discord.py`, Slack Bolt), stream consumers, and tool-calling AI agents—next to their data without rewriting them into deterministic WebAssembly handlers or step-function DSLs.
+
+Existing systems force an expensive trade-off:
+
+- **Whole-process deterministic replication and VM checkpointing** (CRANE, OneBarrier, Remus) preserve unmodified binaries, but pay continuous steady-state overhead (30–100%+), fight thread/timer/RNG non-determinism across the entire lifetime of a process, or require custom datacenter network ordering.
+- **Durable execution frameworks** (DBOS, Restate, Temporal, Atomix) achieve low runtime overhead and clean side-effect replay, but require restructuring application logic into explicit deterministic workflows and steps.
+
+**Lenticel targets the gap between them via *turn-scoped boundary determinism*.**
+
+Instead of making a container durable or deterministic over its lifetime, Lenticel treats the container as a **disposable process whose heap is a volatile cache**, and makes only its **three boundary ports** durable:
+
+1. **Connection port** (inbound events & persistent external sessions)
+2. **Data port** (fenced database reads & per-turn buffered writes)
+3. **Effect port** (journaled, secret-injecting outbound requests)
+
+All durable state for one Worker—its data keys, its committed logical input cursor, its upstream connection session checkpoint, its uncommitted effect journal, and its monotonic owner generation—lives in one indivisible single-partition key group called a **Plot**.
+
+### Architectural Separation from OleaphDB
+
+Lenticel lives in its own repository and **never depends on `oleaph-*` crates**. All storage operations cross the narrow [`lenticel_core::PlotStore`](crates/core/src/plot.rs) trait:
+
+```text
+                ┌──────────────────────────────────────────────┐
+                │            Guest Container (Worker)          │
+                │  Unmodified image + libraries (heap = cache) │
+                └──────▲───────────────▲────────────────┬──────┘
+         Local WS/HTTP │  RESP / HTTP  │     HTTP/HTTPS │ (no direct WAN)
+         ┌─────────────▼───┐   ┌───────▼───────┐   ┌────▼──────────┐
+         │ Connection Port │   │   Data Port   │   │  Effect Port  │
+         │  (lenticel-ws)  │   │(resp / native)│   │(lenticel-http)│
+         └───────▲─────────┘   └───────┬───────┘   └────┬─────┬────┘
+     External WS │                     │                │     │ Injects secrets
+     & sessions  │                     ▼                │     ▼
+         ┌───────┴─────────┐   ┌────────────────────────▼┐  ┌──────────────────┐
+         │ Outside Service │   │ lenticel_core::PlotStore│  │ Outside REST API │
+         └─────────────────┘   └───────────▲─────────────┘  └──────────────────┘
+                                           │
+                     ┌─────────────────────┴─────────────────────┐
+                     │                                           │
+           ┌─────────┴──────────┐                     ┌──────────┴──────────┐
+           │ MemoryPlot / Mock  │                     │   OleaphDB Binding  │
+           │ (Harness & Tests)  │                     │ (group::whole Plot  │
+           └────────────────────┘                     │  + Guarded scripts) │
+                                                      └─────────────────────┘
+```
+
+This direction of dependency yields three concrete benefits:
+
+1. **Zero core-storage changes in OleaphDB:** As detailed in §4, OleaphDB's existing unsplittable `group::whole` key layouts and shard-evaluated integer bounds checks (`Bounds::new` inside `Guarded`) suffice to implement `PlotStore` today.
+2. **Code reuse across Option B and Option C:** `oleaph-http` can embed `lenticel-ws` directly to feed external WebSocket sessions into deterministic WebAssembly Apps (Option B), sharing 100% of protocol session/resume adapters with container Workers (Option C).
+3. **Standalone falsification and research evaluation:** All chaos tests, fault-injection harnesses, and protocol benchmarks run standalone against `MemoryPlot` or any `PlotStore` backend without coupling to OleaphDB's consensus build or `.ael` locks.
+
+---
+
+## 2. Formal Protocol and Safety Guarantees
+
+The core state machine is implemented in [`crates/core`](crates/core/src/lib.rs) and modeled in Quint in [`specs/lenticel.qnt`](specs/lenticel.qnt) (with deterministic scenario tests in [`specs/lenticel_test.qnt`](specs/lenticel_test.qnt)).
+
+### 2.1 Plot State
+
+A Plot holds seven logical components updated within a single unsplittable storage group:
+
+- `generation: Option<Generation>` — monotonic `NonZeroU64` fencing token raised by 1 on **every** takeover and **every** container start (`PlotStore::claim`).
+- `input_pos: InputPos` — monotonic `u64` logical cursor naming the last committed inbound event delivered by Lenticel.
+- `open_turn: Option<OpenTurn>` — the event that holds position `input_pos + 1` until it commits, is skipped, or is abandoned: its `TurnId`, its `TurnTrigger` (`Upstream(event cursor)` or `Internal(unique firing id)`), the generation that last delivered it, and the number of delivery attempts. Written by `PlotStore::open_turn` before delivery, so the count survives runner crashes. A `TurnId` is only a position; the trigger is what ties `effects` and the attempt count to one event.
+- `session_bootstrap: Option<SessionBootstrap>` — durable upstream session identity, epoch-open starting cursor (`initial_cursor`), and bootstrap cache frames (`session_epoch`, `upstream_session_id`, `initial_cursor`, `bootstrap_frame_bundle` or `oleaph-objects` blob pointer). Written when a session opens or bootstrap metadata changes via `PlotStore::save_session_bootstrap`. Within the same `session_epoch`, `initial_cursor` is immutable (`SessionEpochViolation`), so `save_session_bootstrap` can never advance the resume point past queued uncommitted events, and per-turn commits never rewrite bootstrap frames through Raft.
+- `upstream_cursor: Option<UpstreamCursor>` — upstream resume token/sequence (`session_epoch`, `cursor`) of the **last committed turn** (or last delivered Level-0 checkpoint via `PlotStore::advance_level0_cursor`).
+- `effects: Map<EffectSlot, EffectRecord>` — journal of outbound requests of `open_turn` (empty when no turn is open), addressed by `EffectSlot = (TurnId, EffectKey, EffectOccurrence)` and holding either `InFlight` or `Completed { outcome: RecordedOutcome }`.
+- `data: Map<Bytes, (Bytes, KeyExpiry)>` — committed application records (with `KeyExpiry`: `Persistent`, `PreserveExisting`, `AfterMs`, `AtUnixMs`) scoped to this Worker.
+
+#### Resolving the Resume Cursor Across Fresh and Reset Sessions (`effective_resume_point`)
+
+When a runner fails over—including before the first turn of a new or reset session has committed—`PlotSnapshot::effective_resume_point()` selects the resume cursor deterministically:
+
+1. If `upstream_cursor` exists **and** `upstream_cursor.session_epoch == session_bootstrap.session_epoch`, resume from `upstream_cursor.cursor`.
+2. Otherwise (`upstream_cursor` is absent, or still holds an older `session_epoch` after a session reset), resume from `session_bootstrap.initial_cursor` (the upstream position recorded when `session_epoch` opened).
+
+If upstream accepts `RESUME`, it replays every event after that point (including events the dead runner had queued in memory) and Lenticel numbers them from `input_pos + 1`. If upstream rejects `RESUME` (e.g., Discord `Invalid Session` after a prolonged outage), Lenticel increments `session_epoch` with the new session's starting cursor, persists `SessionBootstrap`, emits an explicit `SessionGap { old_epoch, new_epoch, at_input_pos }` audit event/metric, warms the container, and continues numbering delivered turns from `input_pos + 1`.
+
+A new epoch is saved **between** turns. While the current generation is running an upstream turn, `save_session_bootstrap` refuses a new `session_epoch` (`TurnStillOpen`), because that turn could no longer commit and its event would not return. The runner lets the turn finish first; if it cannot finish, the runner kills the container and claims again, and the interrupted turn is then abandoned with its epoch.
+
+### 2.2 Turn Lifecycle
+
+1. **Two-Step Fence-First Claim (`g -> g + 1`):** Every time a node claims a Worker—or respawns a crashed/failed container locally—it calls `PlotStore::claim()`:
+   - **Step 1 (Fence):** Atomically increment `plot.generation` by 1 to obtain `g`. The moment this write applies, every older container `< g` is permanently fenced out.
+   - **Step 2 (Quiescent Read):** Read `(stored_gen, input_pos, open_turn, session_bootstrap, upstream_cursor)` and verify `stored_gen == g` (failing with `StaleGeneration` if superseded).
+2. **Turn Open, Turn Identity & Durable Poison-Turn Quarantine (One Turn at a Time in v1):** After warming the fresh container with `session_bootstrap`, and **before** delivering an event, the runner calls `PlotStore::open_turn(g, input_pos, trigger)`. What happens depends on the turn already stored at that position:
+   - **None, or the same trigger:** the attempt count goes up by 1 (from 0 if none was stored), and `OpenedTurn::prior_effects()` returns the journal left by earlier attempts of that same event. This is the only source of `prior_effects`.
+   - **A different trigger, and the stored turn is abandoned (`OpenTurn::is_abandoned`):** its container is gone (older generation) and nothing will deliver its event again, because it was an internal trigger or belongs to an earlier `session_epoch`. Its journal and count are discarded in the same write, the new turn starts at attempt 1, and `OpenedTurn::abandoned()` names the lost turn so the runner emits a `TurnAbandoned` audit event.
+   - **A different trigger, and the stored turn can still come back:** refused with `TurnStillOpen`. Upstream will redeliver that event, and dropping its journal would send its requests twice. The runner holds the new trigger (typically a timer that fires during recovery) until the redelivered event has finished.
+
+   If `OpenedTurn::attempts() > max_turn_attempts`, the event is **not** delivered: Lenticel quarantines the Worker and awaits an operator decision (`PlotStore::skip_poison_turn` dead-letters the event, closes the turn, and prunes its journal). The same operator action resolves a `TurnStillOpen` whose event upstream never redelivers. Otherwise the runner opens an empty `Draft` and sets `consumed = ∅`.
+
+   A batch turn (Q1, escape hatch A) uses the cursor of its **first** event as the trigger, so a redelivered batch with a different length still meets its own journal instead of dropping it. Internal triggers are not redelivered after a crash: a timer or webhook that must run to completion has to be stored in the Plot first (escape hatch B).
+3. **In-Turn and Background Data Operations:** While a turn is open, **both** turn-attributed Data-port writes and unturned background writes stage serialized mutations into the **same active `&mut Draft`**. `Draft::incr_by` on an untouched key emits `KeyExpiry::PreserveExisting` (mapping to `oleaph_storage::Lives::AsBefore`) so stored rate-limit counter TTLs survive turn commits alongside staged TTLs. Only when **no** turn is open do background Data-port writes execute directly via `PlotStore::execute_fenced`.
+4. **Parallel-Safe Outbound Effect Matching (`decide_turn_replay`) and Best-Effort Background HTTP Check:**
+   - **Unturned background HTTP (best-effort zombie suppression):** Outbound HTTP requests with no active `TurnId` carry no `EffectSlot`; calling `PlotStore::verify_generation(g)` before sending narrows the zombie send window and fail-stops stale containers, **but does not provide an at-most-once guarantee** (an owner could pass the check, pause across a takeover, and then transmit). The at-most-once send guarantee outside `[record_intent, record_outcome]` applies strictly to requests **inside a turn**.
+   - **In-turn HTTP (`decide_turn_replay(&prior_effects, &consumed, &key, occ)`):**
+     - **Matching `Completed { outcome }` in `prior_effects` (`ReplayDecision::Reuse`):** Matches in any arrival order, marks `(key, occ)` in `consumed`, and replays `outcome` (either the recorded HTTP response or the recorded `TransportFailure` such as timeout/connection refused so a guest `try/catch` takes the same recovery path without appearing ambiguous).
+     - **Matching `InFlight` in `prior_effects` (`ReplayDecision::AmbiguousInFlight`):** Runner died inside `[record_intent, record_outcome]` (or mid-stream before response EOF). Under `AmbiguousPolicy::Halt`, fail-stop; under `RetrySend`, first call `PlotStore::prepare_ambiguous_retry(g, &slot)` to verify `generation == g` and `InFlight` status on the Plot before re-sending with deterministic `Idempotency-Key`.
+     - **Absent from `prior_effects` while unconsumed entries remain (`ReplayDecision::HoldUntilPriorConsumed`):** In `Promise.all([A, B])` where Run 1 recorded `A` and crashed before recording `B`, `B` may arrive at the Effect port before `A` on Run 2. Rather than falsely declaring divergence, the Effect port **holds (parks) `B`** until `A` arrives and consumes its record, then re-evaluates and releases `B` as `SendNew`. `MismatchPolicy` (`Halt` or `Escalate`) fires **only** if the turn attempts to finish or the hold timer (`effect_hold_timeout`) expires while prior records remain unconsumed.
+     - **Absent from `prior_effects` and all `prior_effects` consumed (`ReplayDecision::SendNew`):** Call `PlotStore::record_intent(g, slot)` (refused with `TurnNotOpen` unless `g` opened the turn) and transmit **only** on `IntentOutcome::RecordedNew`. Once the full response (after stream EOF) or handled transport error is ready for the guest, persist it via `PlotStore::record_outcome(g, &slot, outcome)` and mark `(key, occ)` consumed.
+5. **Exact-Position Atomic Turn Commit (`TurnCommit` with Mandatory `TurnOrigin`):**
+   `TurnCommit::new` requires an explicit `TurnOrigin` (`TurnOrigin::Upstream(&cursor)` for session events, carrying the cursor of the last event in the turn, or `TurnOrigin::Internal` for local timers/webhooks) so callers cannot accidentally omit the upstream cursor and re-deliver a committed event on resume. `PlotStore::commit_turn(&commit)` atomically verifies `plot.generation == g`, `plot.input_pos == commit.expected_pos()`, that `g` itself opened `turn` for the same kind of trigger (`TurnNotOpen`), matching `session_epoch`, and full consumption of every recorded effect for `turn` (`PlotError::UnconsumedEffect`), then applies `draft` (resolving `KeyExpiry::PreserveExisting`), advances `input_pos` to `next_pos`, closes `open_turn`, updates `upstream_cursor` when `TurnOrigin::Upstream`, and prunes `turn`'s effect records in **one** Plot write.
+
+### 2.3 Key Safety Argument and Checked Invariants
+
+Because `claim()` fences *before* reading, every container start claims a new `Generation`, `record_intent` gates transmission on `IntentOutcome::RecordedNew`, `prepare_ambiguous_retry` fences retries, and `SessionBootstrap::initial_cursor` + `TurnOrigin::Upstream` govern upstream resume positions, [`specs/lenticel.qnt`](specs/lenticel.qnt) checks seven invariants across deterministic scenarios ([`specs/lenticel_test.qnt`](specs/lenticel_test.qnt)) and randomized simulation (`quint run --invariant safety`, 2,000+ traces per gate run):
+
+1. **`oneAuthority`:** Every accepted Plot mutation (`claim`, `data`, `open_turn`, `session_bootstrap`, `upstream_cursor`, `effects`, `commit_turn`, `skip_poison_turn`) comes from the active `plot.generation` in monotonically non-decreasing generation order.
+2. **`contiguousAtMostOnceTurns`:** Turns commit at most once in contiguous order `1..input_pos` with no duplicates or gaps.
+3. **`validSessionResume`:** Whenever a session is open, `effectiveResumeCursor` always resolves inside the active epoch's `[sessionStartCursor, sessionStartCursor + epochEventsReceived]`—never missing before the first turn commits, never pointing to a stale prior epoch after a session reset, and never skipping queued uncommitted events.
+4. **`noSilentDuplicateEffects`:** Every **in-turn** request `(event, fp, occ)`, named by the event rather than its position, is transmitted to the outside world **at most once** across all crash, partial-`Promise.all`, local-restart, and split-brain schedules unless `AmbiguousPolicy::RetrySend` explicitly fires on a fenced `InFlight` record.
+5. **`cleanJournalAfterCommit`:** Committed turns leave zero residual entries in `effects`, and no turn with unconsumed recorded effects can commit.
+6. **`journalBelongsToOpenEvent`:** Every entry in `effects` was written for the event that holds `open_turn`; no event ever sees another one's journal.
+7. **`noSkippedUpstreamEvents`:** Upstream events of one `session_epoch` commit or are skipped in order, with no gap.
+
+---
+
+## 3. Design Rulings on the Eight Open Questions
+
+### Q1. Is a turn the right unit of recovery?
+
+**Ruling: Yes for event-driven handlers, paired with two explicit escape hatches.**
+
+- **Standard event handler (1 event → 1 turn):** The primary target for chat bot commands, queue consumers, and webhook/agent triggers. (Experiment 2 will measure the exact empirical share of single-turn vs. batching/background handlers across target codebases.)
+- **Escape hatch A — Batching / coalescing consumers:** A consumer that buffers $N$ events before flushing opens a *batch turn* advancing `expected_pos -> expected_pos + N` in one `TurnCommit`. If the process crashes mid-batch, all $N$ events replay into the new generation.
+- **Escape hatch B — Long-deferred replies ("answer 10 minutes later"):** A turn MUST NOT stay open across multi-minute sleeps, because holding a draft open stalls subsequent turns and enlarges replay blast radius. Instead, the initial turn writes a job record into its Plot (or schedules an Oleaph timer) and commits immediately; the timer firing later opens its own turn.
+- **Unturned background work:** Periodic health pings or background timers without an inbound event execute Data writes via `PlotStore::execute_fenced` when idle and coalesce into the active `Draft` while a turn is open; unturned outbound HTTP calls perform a best-effort `PlotStore::verify_generation` check before sending.
+
+### Q2. What should concurrent turns see?
+
+**Ruling: Process strictly one active turn at a time per Worker in v1; defer bounded epochs.**
+
+Allowing overlapping concurrent turns inside one shared-memory process creates two hazards:
+
+1. Isolating Data-port drafts between Turn A and Turn B while both mutate the same JavaScript/Python heap breaks single-process consistency assumptions.
+2. Merging overlapping turns into an unbounded "Causal Epoch" that commits only when all active turns drain risks **epoch starvation**: on a busy bot where at least one event is always in flight, the epoch never closes, nothing commits, and a crash replays unbounded history. Per-key serial dispatch has the same cursor-blocking flaw whenever different keys share one monotonic `InputPos`.
+
+Therefore:
+
+- **v1 rule (One Turn at a Time per Worker):** The Connection port queues inbound frames while a turn is open and dispatches event $k+1$ only after turn $k$ commits (or the container fail-stops). Because a single turn's multiple Redis writes collapse into **one** 1-RTT Plot commit at turn end, serial turn execution stays fast for typical bot/agent message rates. Throughput scales horizontally by sharding accounts/guilds across multiple Workers.
+- **Future extension (Bounded Epochs):** Only if benchmarks demand intra-Worker concurrency later, add epochs gated by a hard `max_epoch_turns` admission barrier (new events wait once $K$ turns enter the epoch, guaranteeing the epoch drains and commits in bounded time) and extend `PlotStore` to clear all turns in the epoch atomically.
+
+### Q3. How should a turn's end be found without code changes?
+
+**Ruling: Never guess turn completion from network silence alone. Use a three-tier attribution and completion contract.**
+
+Silence (e.g., "no Redis command for 50 ms") is unsound: a slow LLM call looks identical to completion. Under v1's one-turn-at-a-time dispatch, Lenticel defines three tiers:
+
+| Tier | Mechanism | Code Change | How Turn Attribution & End Work |
+| --- | --- | --- | --- |
+| **0 (Contained)** | None | 0 lines | No turn drafts; every Data port command executes immediately via `PlotStore::execute_fenced`. Connection port persists `SessionBootstrap` on session open and checkpoints delivered event positions via fenced `PlotStore::advance_level0_cursor`. |
+| **1a (Preload Hook)** | `NODE_OPTIONS="--import @lenticel/node-preload"` or Python `sitecustomize` | 0 app lines (env var only) | Preload wraps inbound WS frame / HTTP request dispatch in `AsyncLocalStorage` / `contextvars`, tracks child async I/O handles (ignoring unref'd background timers), tags outbound HTTP with `X-Lenticel-Turn` (stripped by Effect port), and tags Data port commands. Turn closes when the root handler settles **and** tracked child handles drain (bounded by `turn_timeout`). Untracked background timers carry no turn ID: their Data writes coalesce into the active `Draft` if a turn is open (or run via `execute_fenced` when idle), and their HTTP calls run best-effort `verify_generation` before sending. |
+| **1b (Explicit SDK)** | `await lenticel.turn(id, fn)` / `async with lenticel.turn():` | 2–5 lines | Application explicitly delimits turn start and end; immune to userland queue context loss. |
+
+### Q4. What may differ on a rerun? (Solving Cold-Start Cache Asymmetry)
+
+**Ruling: Persist session bootstrap state in the Plot, separate reads from effects, and match effects by canonical fingerprint + occurrence.**
+
+- **Cold-start cache asymmetry:** While warm, `discord.js` holds `Guild`, `Channel`, and `User` state in `client.guilds.cache`, emitting zero `GET`s and one `POST`. After a container or node crash, an empty heap would fail or emit unexpected cache-fill `GET`s.
+- **Four-part mitigation:**
+  1. **Durable Session Bootstrap Synthesis:** The Connection port saves compact bootstrap frames (`READY`, essential `GUILD_CREATE` metadata, or an `oleaph-objects` blob key) in `SessionBootstrap` inside the Plot. Even after full host loss, the new host replays bootstrap frames to warm the new container *before* redelivering `input_pos + 1`.
+  2. **Data Port Reads Are Live, Not Journaled:** Extra Redis cache-fill reads on a cold rerun hit `PlotStore::read_in_turn` and never affect the effect journal.
+  3. **Idempotent Metadata `GET` Bypass (Optional Policy):** Declared read-only upstream endpoints may run as read-through cache lookups outside mutating `EffectSlot`s.
+  4. **Canonical Fingerprinting & Deterministic Seeding:** `EffectKey` normalizes volatile headers, and Tier 1a preload optionally seeds `Date.now()` / non-crypto UUIDs from `(worker_id, turn_id)` so generated idempotency nonces match across reruns.
+
+### Q5. What happens when memory is ahead of the database?
+
+**Ruling: Mandatory `SIGKILL` fail-stop AND mandatory new `Generation` claim on every restart.**
+
+If `commit_turn`, `execute_fenced`, `verify_generation`, `save_session_bootstrap`, `prepare_ambiguous_retry`, `record_intent`, or `record_outcome` returns any error, guest heap memory is ahead of durable Plot state and cannot be rolled back:
+
+- On `StaleGeneration`: Lenticel **immediately `SIGKILL`s the container**, closes local ports, and yields ownership without restarting.
+- On any other commit/backend failure or divergence halt: Lenticel **immediately `SIGKILL`s the container** and, before starting a replacement container (even on the *same* host!), **MUST call `PlotStore::claim()` to acquire `g + 1`**. Reusing generation `g` across two container lifecycles is forbidden: it would prevent the Plot fence from distinguishing delayed packets of the dying container from the new one and would leave the claim-time `PlotSnapshot` stale.
+
+### Q6. Which protocols and Redis commands are supported?
+
+**Ruling: Wave 1 = WebSocket + HTTP/HTTPS + RESP2/RESP3 & Native KV HTTP. Wave 2 = Native Graph (`Vgp`), S3, and MCP/Search. Execute full Redis atomically at Level 0; support an explicit `Draft` command set at Level 1.**
+
+- **RESP key wrapping:** Lenticel's local RESP Data port listens on a container-private Unix/loopback socket dedicated to `(worker_id, generation)` and rewrites every guest key `K` into the Worker's single Plot slot (`{<wid>}:kv:<K>`), eliminating both missing `AUTH` identity and multi-key `CROSSSLOT` failures.
+- **Rich Redis commands (`INCR`, `HSET`, `ZADD`, `LPUSH`, `EXPIRE`, `SET NX`):**
+  - **At Level 0 (and when idle between Level-1 turns) via `PlotStore::execute_fenced`:** `lenticel-resp` never bypasses `PlotStore` and never lowers rich commands into client-side read-then-put. It passes `FencedCommand::AddI64`, `FencedCommand::Write` (with `KeyExpiry`), or `FencedCommand::Native { protocol: "resp", args }` through `PlotStore::execute_fenced`, which wraps the native command in a fenced shard execution (`MULTI` → `INCRBY {<wid>}:__lenticel:gen 0 MIN <g> MAX <g>` → `<native command on {<wid>}:kv:K>` → `EXEC`). Every command OleaphDB's RESP engine supports works atomically.
+  - **At Level 1 while a turn is open (serialized `&mut Draft`):** Both turn commands and any concurrent background-timer commands serialize against the single open `&mut Draft` + `PlotStore::read`. `Draft` carries `KeyExpiry` (`Persistent`, `AfterMs`, `AtUnixMs`) on `Put` and `Draft::incr_by`, implements an explicit lossless subset (strings with `EX`/`PX`/`EXAT`/`PXAT`/`NX`/`XX`, counters, and hashes), and **cleanly refuses unsupported commands** (`ERR command '<cmd>' is not supported inside a Lenticel Level-1 turn`). Experiment 2 measures command frequencies across 5 real OSS programs to finalize the v1 `Draft` command set.
+
+### Q7. How is a Worker isolated, given secrets, and charged?
+
+**Ruling: Zero direct WAN egress, host-side secret injection, and wall-clock resource leases.**
+
+- **Network isolation:** Container runs in an isolated Linux network namespace (or microVM in multi-tenant production) with **no default route to the internet**—only local sockets to Lenticel's three host-side ports.
+- **Host-side secret custody:** Container receives opaque placeholder tokens (`DISCORD_TOKEN=lenticel-secret-ref:discord`); Connection and Effect ports inject real credentials on the host only toward allowlisted destinations (enforcing `oleaph-http`'s private-IP SSRF rules).
+- **Resource limits & billing:** Enforced via cgroup v2 (`cpu.max`, `memory.max`, `pids.max`) and billed on `(vcpu_ram_tier × active_lease_seconds) + egress_bytes + plot_ops`.
+
+### Q8. Can this extend to BFT namespaces?
+
+**Ruling: Keep v1 strictly CFT; preserve the narrow `PlotStore` boundary for future TEE or zkTLS attestation.**
+
+In BFT namespaces (`crates/replication/bft`), independent operators cannot trust one host's unverified external I/O claims. Future BFT support wraps Lenticel's ports in an attested TEE enclave (Oasis ROFL model) signing `PlotStore` batches, or attaches MPC-TLS/zkTLS transcript proofs (DECO) to Effect records, without altering guest containers or turn semantics.
+
+---
+
+## 4. Binding Lenticel to OleaphDB (Verified Against `oleaph_storage::group`)
+
+Inspecting [`crates/storage/src/group.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/storage/src/group.rs) and [`crates/access/sdk/src/map.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/access/sdk/src/map.rs) in OleaphDB establishes the exact key-grouping rules required so shard splits never scatter a Worker's Plot.
+
+### 4.1 Unsplittable Key Layouts (`group::whole`)
+
+`oleaph_storage::group::whole(key)` protects **only two** key layouts from being divided by a shard split. Plain SDK maps (`Map::named(ns, "gen")`) begin with the map name rather than `group::MARK` (`0xFF`) or `app/<name>/\xFF`, so `group::whole` returns `None` and a shard split would scatter them.
+
+An OleaphDB `PlotStore` implementation MUST therefore use `Map::<Raw, Vec<u8>>::whole(namespace)` (raw namespace keys) formatted in one of OleaphDB's two unsplittable layouts:
+
+#### Layout A — Slotted Group Layout (Default, and Required for `lenticel-resp`)
+
+Every key is built with `oleaph_storage::group::key(name, rest)`, producing:
+
+```text
+0xFF | CRC16("{<wid>}") % 16384 (2B BE) | escaped("{<wid>}:...") | 0x00 0x01 | rest
+```
+
+Because `Slot::of` hashes the `{<wid>}` tag, all control keys and guest RESP keys share the exact same 2-byte `Slot`, sort in one contiguous unsplittable slot span, and work identically through `oleaph-sdk` (`Map::<Raw, _>::whole`) and `oleaph-resp` (`MULTI ... EXEC`):
+
+| Logical Item | Grouped Redis Name (`name`) | Part (`rest`) | Value Encoding |
+| --- | --- | --- | --- |
+| Fencing generation | `{<wid>}:__lenticel:gen` | `b"s"` | Decimal ASCII `i64` (`1, 2, ...`) |
+| Logical input cursor | `{<wid>}:__lenticel:pos` | `b"s"` | Decimal ASCII `i64` (`0, 1, ...`) |
+| Open turn | `{<wid>}:__lenticel:open` | `b"s"` | Binary `OpenTurn` (turn, trigger, generation, attempts; removed on commit/skip) |
+| Upstream event cursor | `{<wid>}:__lenticel:ucur` | `b"s"` | Binary `UpstreamCursor` (updated in `commit_turn` / `advance_level0_cursor`) |
+| Session bootstrap | `{<wid>}:__lenticel:sess` | `b"s"` | Binary `SessionBootstrap` (includes `initial_cursor`, written on session/guild change) |
+| Effect journal slot | `{<wid>}:__lenticel:fx:<turn>:<fp_hex>:<occ>` | `b"s"` | Binary `EffectRecord` (`InFlight` or `Completed(RecordedOutcome)`) |
+| Guest Redis key `K` | `{<wid>}:kv:<K>` | `b"s"` / hash field / zset part | Standard `oleaph-resp` encoding (`KeyExpiry::PreserveExisting` → `Lives::AsBefore`) |
+
+#### Layout B — App Plot Layout (For `lenticel-data` Native KV Co-existing with a Wasm App)
+
+Slotted Redis keys (`0xFF...`) and Wasm App spaces (`app/<app_name>/...`) are **disjoint key ranges** in OleaphDB: a Wasm App's default `Naming::Own` interface prepends `app/<app_name>/` to every key, whereas slotted keys outside `app/<app_name>/` are reachable from Wasm only via `Naming::Shared`.
+
+When a Worker uses `lenticel-data` (Native KV) with the explicit goal of migrating handlers into an App `<app_name>` with **zero data movement**, its `PlotStore` formats keys in OleaphDB's second unsplittable layout (`group::plot`):
+
+```text
+app/<app_name>/ | 0xFF (group::PLOT) | escaped("<wid>") | 0x00 0x01 | <oleaph-data key or __lenticel control suffix>
+```
+
+`group::whole` returns `Some(b"app/<app_name>/\xFF<escaped_wid>\x00\x01")`, keeping control metadata and `oleaph-data` records together on one shard while placing the data directly inside `<app_name>`'s `Naming::Own` Plot. **Critical encoding rule:** On the App/SDK side, `oleaph_data::Map::in_plot` MUST be called with a **`Raw` plot key** (`map.in_plot(&Raw::new(wid))`), **never** a `String` (`&String` encodes a null-terminated key part first and `in_plot` escapes that terminator a second time, producing a prefix different from `group::plot(wid.as_bytes())` so the App would not see the Worker's records).
+
+### 4.2 Verified Shard Scripts (`Direct::run`, `Bounds::new`, and Fence-First `claim`)
+
+Note that `oleaph_sdk::Db::run` discards per-operation `Answer` values (`Result<(), Error>`). To receive the newly incremented generation in 1 round trip without an extra read, the OleaphDB `PlotStore` adapter uses **`oleaph_client::Direct::run`** (which returns `Vec<oleaph_storage::Answer>`, yielding `Answer::Integer(g)` from `Op::Add`) or RESP `INCR {<wid>}:__lenticel:gen`, together with `oleaph_storage::Bounds::new(low, high) -> Option<Bounds>`:
+
+- **`PlotStore::claim()` (2 round trips, fence-first):**
+  1. **Fence first (1 RTT):** Execute `Op::Add { key: gen_key, by: 1, within: Bounds::ANY }` via `Direct::run` (or RESP `INCR {<wid>}:__lenticel:gen`), atomically raising generation to `g` and returning `Answer::Integer(g)`. From this log index onward, every `< g` writer is fenced out.
+  2. **Quiescent snapshot read (1 RTT):** Read `gen_key`, `pos_key`, `open_key`, `ucur_key`, `sess_key`, and range `fx_prefix..fx_end` on the single shard. Verify `read_gen == g` (returning `Err(PlotError::StaleGeneration)` if `g + 1` superseded `g`); return `PlotSnapshot`. The adapter keeps the journal it read for the first `open_turn`.
+- **`PlotStore::open_turn(g, expected_pos, trigger)` & `advance_level0_cursor(g, advance, cursor)` (1 RTT each):**
+  - `open_turn` compares `trigger` with the stored `OpenTurn` in the adapter, then runs `Op::Add(gen_key, 0, fence)` + `Op::Add(pos_key, 0, Bounds::new(expected_pos, expected_pos))` + `Op::Put(open_key, OpenTurn { attempts, .. })`, plus `Op::Take` on every `fx_key` of an abandoned turn. Deciding outside the script is safe: only generation `g` can change these keys, so what the adapter read at `claim` (or wrote since) still holds whenever the fence passes.
+  - `advance_level0_cursor` runs `Op::Add(gen_key, 0, fence)` + `Op::Add(pos_key, delta, Bounds::new(next_pos, next_pos))` + `Op::Put(ucur_key, cursor)` for Level-0 checkpoints.
+- **`PlotStore::verify_generation(g)` & `prepare_ambiguous_retry(g, slot)` (1 RTT):**
+  - `verify_generation(g)` runs `Op::Add { key: gen_key, by: 0, within: fence }` (`fence = Bounds::new(g_i64, g_i64)`). `prepare_ambiguous_retry` runs the same fence check and verifies `fx_key` currently holds `EffectRecord::InFlight` before `RetrySend`.
+- **`PlotStore::record_intent(g, slot)` & `record_outcome(g, slot, outcome)` (1 RTT each):**
+  - `record_intent` runs `Op::Add(gen_key, 0, fence)` + `Op::Refuse { key: fx_key }` + `Op::Put(fx_key, InFlight)`. On `Failure::Taken`, it reads `fx_key` and returns `Ok(IntentOutcome::AlreadyRecorded(record))`.
+  - `record_outcome` runs `Op::Add(gen_key, 0, fence)` + `Op::Put(fx_key, Completed { outcome })` (persisting either `RecordedResponse` or handled `TransportFailure`).
+- **`PlotStore::commit_turn(commit)` (1 RTT):**
+  - Let `delta = i64::try_from(commit.next_pos().get() - commit.expected_pos().get())?` (`delta >= 1`) and `target_pos = i64::try_from(commit.next_pos().get())?`.
+  - Let `pos_check = Bounds::new(target_pos, target_pos).ok_or(...)?;`
+  - Execute **one** shard script via `Direct::run`:
+    1. `Op::Add { key: gen_key, by: 0, within: fence }` — verifies `generation == g`,
+    2. `Op::Add { key: pos_key, by: delta, within: pos_check }` — **both verifies `old_pos == expected_pos` AND advances `pos` to `next_pos` in one operation**,
+    3. `Op::Take { key: open_key }` — closes the turn (the adapter has checked that `g` opened it),
+    4. `Op::Put` (mapping `KeyExpiry::PreserveExisting` to `oleaph_storage::Lives::AsBefore`, `Persistent` to `Ends::Never`, and TTLs to `Lives::Ending`) / `Op::Take` for every staged entry in `commit.draft().ops()`,
+    5. `Op::Put` on `ucur_key` when `commit.origin()` is `TurnOrigin::Upstream(cursor)` (`sess_key` bootstrap frames are untouched!),
+    6. `Op::Take` on `fx_key` for each consumed effect slot of `turn`.
+
+### 4.3 Decoupling Worker Ownership from Shard Leadership (`lenticel-lease`)
+
+Raft elections complete in under a second while cold container startup takes 1–3 seconds. Worker placement stays decoupled from shard Raft leadership via a fenced lease key `{<wid>}:__lenticel:lease` (`owner_node`, `generation`, `expires_at_ms`, renewed every 2 s with 6 s TTL). Standby nodes invoke `PlotStore::claim()` only upon lease expiry or explicit graceful handoff.
+
+### 4.4 Shared Connection Port for Option B (Outbound Sockets → Wasm Apps)
+
+`lenticel-ws` drives a consumer-agnostic `EventConsumer` trait:
+
+- **Option B (Oleaph Wasm App consumer):** `oleaph-http` implements `EventConsumer`, delivering outbound WebSocket frames to deterministic Wasm Apps via `application/websocket-events` ([`crates/access/http/src/socket.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/access/http/src/socket.rs)) and committing the App's writes + `UpstreamCursor` + `InputPos` together.
+- **Option C (Lenticel Worker consumer):** `lenticel-runner` implements `EventConsumer`, dispatching one turn at a time to the container.
+
+### 4.5 Language Portability and Multi-Model Data Ports
+
+Because Lenticel operates at socket boundaries rather than compiling guest code to Wasm, **any language runtime and native C/C++/Rust/CUDA addon runs unmodified**:
+
+| Guest Runtime | Level 0 (Contained) | Level 1 (One Turn at a Time, Serial) | Level 1 with Background Timer Separation (Preload / SDK) |
+| --- | --- | --- | --- |
+| **JS / TS (Node.js)** | 0 lines | 0 lines | **0 lines** (`@lenticel/node-preload` via `AsyncLocalStorage`) or 2–5 line SDK |
+| **Python (`asyncio`)** | 0 lines | 0 lines | **0 lines** (`lenticel-python-preload` via stdlib `contextvars`) or 2–5 line SDK |
+| **Go / Rust / JVM / C#** | 0 lines | 0 lines | 2–5 lines (`X-Lenticel-Turn` context header separating turn work from background timers) |
+
+Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP surfaces over the Worker's Plot:
+
+1. **Native Typed KV (`oleaph-data` over Layout B App Plots):** Enables zero-conversion progressive migration of handlers into Wasm Apps (§4.1 Layout B).
+2. **Native Graph (`oleaph-graph` / `Vgp`):** In [`crates/storage/src/group.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/storage/src/group.rs), `holds_partition(span, vgp)` places virtual graph partition `Vgp(n)` on the exact same shard as `Slot(n)`. Choosing `Vgp(Slot::of(b"{<wid>}").get())` co-locates the Worker's dedicated graph partition on the **exact same shard** as its Layout A Plot. Level 0 executes graph mutations fenced immediately; Level 1 pre-allocates vertex ID blocks and layers a `GraphDraft` (`added_nodes`, `added_edges`, `removed_edges`) over `neighbors` queries. Cross-`Vgp` edges use OleaphDB's two-phase `EdgeIntent` commit at turn end, fail-stopping and restarting the container under `g + 1` if contention aborts the commit.
+3. **S3 Objects and Local MCP / Search (`oleaph-objects`, `oleaph-mcp`):** Provides fenced object storage and `remember` / `search` / `ask` RAG tools over local sockets for Python/TS AI agents.
+
+---
+
+## 5. Falsification Experiments and Go/No-Go Gate
+
+**Run Experiments 1–3 with one turn at a time before building distributed scheduling or multi-tenant isolation.**
+
+### Experiment 1: Unmodified `discord.js` Bot Under Container AND Runner Kills
+
+- **Setup:** Unmodified `discord.js` v14 bot pointed at `lenticel-ws` + `lenticel-http` via config/env only. Run two distinct chaos schedules under live message traffic:
+  - **Schedule 1a (Container kill):** `SIGKILL` only the guest Node container every 5–15 s while `lenticel-harness` stays up.
+  - **Schedule 1b (Full runner + container kill):** `lenticel-harness` runs `MemoryPlot` inside a **separate long-lived store daemon process over a local Unix domain socket** (so `MemoryPlot` outlives killed runners without waiting for Milestone 3's OleaphDB adapter) and `SIGKILL`s **both** the Lenticel runner process and the guest container—including right after session open/reset before any turn commits, while multiple events are queued, and while a timer turn is open—restarting a fresh Lenticel runner connected to the store socket.
+- **Measures:** Upstream Discord session drops / re-identifies, missed or duplicated inbound messages, warm-cache errors after `SessionBootstrap` replay, and lines of bot code changed (target: **0**).
+- **Falsification threshold:** Trouble if `discord.js` rejects gateway URL rewriting, fails on replayed `SessionBootstrap` frames after a runner kill, or requires vendor library patches.
+
+### Experiment 2: Preload Turn Attribution & Redis Command Census Across Five Real OSS Programs
+
+- **Setup:** Trace 5 unmodified open-source programs (Node.js `discord.js` + `ioredis` bot, Slack Bolt app, Python or TS tool-calling AI agent, webhook + `setInterval` worker, multi-channel chat bot):
+  1. **Turn attribution & completion accuracy:** Measure `%` of event-caused Data/Effect operations attributed to the active turn (vs. leaked to background Tier 0) and `%` of turns whose completion is detected without premature close or >5 s hang.
+  2. **Empirical workload & Redis command census:** Record (a) the share of single-turn handlers vs. batching/deferred handlers, and (b) the exact frequency distribution of Redis commands (`GET`/`SET`/`DEL`/`INCR`/`HSET`/`ZADD`/`LPUSH`/`EVAL`, etc.) to freeze the v1 Level-1 `Draft` command set.
+- **Go/No-Go threshold:** Require **≥ 95% attribution recall and 0% cross-turn misattribution** to ship Tier 1a preload as automatic; otherwise require explicit 3-line Tier 1b `lenticel.turn()` wrappers for Level 1 and default zero-code containers to Level 0.
+
+### Experiment 3: Crash-at-Effect-Boundary Replay Determinism
+
+- **Setup:** `SIGKILL` the container immediately after `record_outcome` on each outbound HTTP request (including partial-crash `Promise.all` requests where only one sibling completed, handled transport errors, and streaming LLM calls), claim `g + 1`, replay `SessionBootstrap` + the event, and evaluate `decide_turn_replay` (`HoldUntilPriorConsumed` included) and `commit_turn` (`UnconsumedEffect` check included).
+- **Compare:** Naive matching (Config A) vs. `SessionBootstrap` + canonical `(EffectKey, EffectOccurrence)` matching with `HoldUntilPriorConsumed` (Config B) vs. Config B + preload clock/UUID seeding (Config C).
+- **Go/No-Go threshold:** Require **≥ 90% clean replay** without `Diverged` or `UnconsumedEffect` on standard bot/agent handlers; otherwise scope automatic effect replay to Tier 1b / Level 2 Apps.
+
+### Experiments 4 & 5: Split-Brain Fencing (Including Claim Race) & 3-Node Commit Latency
+
+- **Experiment 4:** Pause `g1` (`SIGSTOP`) both mid-turn AND right between `g2`'s `claim` Step 1 (fence) and Step 2 (read) on a 3-node OleaphDB cluster; resume `g1` and verify **0 bytes** from `g1` apply and turn $N$ commits **at most once**.
+- **Experiment 5:** Benchmark direct `oleaph redis` vs. Lenticel Level 0 (fenced `MULTI`) vs. Lenticel Level 1 (1-RTT `commit_turn` collapsing $M$ writes) on 3 CFT nodes.
+
+---
+
+## 6. Workspace Crate Map and Phased Implementation Roadmap
+
+### 6.1 Planned Crate Structure
+
+| Path | Crate / Package | Responsibility |
+| --- | --- | --- |
+| `crates/core` | `lenticel-core` | **Implemented.** `Generation`, `InputPos`, `TurnId`, `TurnTrigger`, `OpenTurn`, `SessionBootstrap`, `UpstreamCursor`, `KeyExpiry`, `Draft` (`put_with_expiry`, `delete`, `incr_by`), `RecordedOutcome`, `decide_turn_replay` (`HoldUntilPriorConsumed`), `FencedCommand`, `TurnCommit`, `PlotStore`, `MemoryPlot`. |
+| `crates/ws` | `lenticel-ws` | Outbound Connection port: persistent WS session, heartbeat/resume, split `SessionBootstrap` + per-turn `UpstreamCursor`, `SessionGap` reporting, one-turn-at-a-time queue. |
+| `crates/resp` | `lenticel-resp` | Local RESP2/RESP3 Data port: maps keys into Layout A (`group::key`), routes idle/Level-0 commands via `PlotStore::execute_fenced`, and coalesces open-turn + timer writes into `&mut Draft`. |
+| `crates/data` | `lenticel-data` | Multi-model local Data port (HTTP/JSON, S3, MCP): Layout B `oleaph-data` Native KV (`Raw` plot keys), co-located `Vgp` graph overlay, objects, and semantic search. |
+| `crates/http` | `lenticel-http` | Outbound Effect port: SSRF guard, secret injection, `HoldUntilPriorConsumed` parking, `RecordedOutcome` (responses + handled transport errors), `verify_generation` for background HTTP. |
+| `crates/lease` | `lenticel-lease` | Worker ownership lease renewal, expiry detection, and fence-first takeover over `PlotStore`. |
+| `crates/runner` | `lenticel-runner` | Container supervisor (netns / OCI), socket wiring, one-turn-at-a-time coordinator, mandatory `SIGKILL` + fresh `claim()` (`g + 1`) on any `PlotError`. |
+| `crates/harness` | `lenticel-harness` | Out-of-process Unix-socket `MemoryPlot` server (for runner-kill persistence in Milestone 1) and chaos runner executing Experiments 1–5. |
+| `hooks/node` | `@lenticel/node-preload` | Optional Node.js `--import` module tracking turn completion and background timer separation via `AsyncLocalStorage`. |
+| `hooks/python` | `lenticel-python-preload` | Optional Python `sitecustomize` module tracking `asyncio` turns via `contextvars`. |
+
+### 6.2 Ordered Implementation Milestones
+
+1. **Milestone 1 — Falsification Prototype (`lenticel-ws` + `lenticel-http` + `hooks/*` + `lenticel-harness`):** Host `MemoryPlot` in `lenticel-harness`'s separate local-socket daemon process and run **Experiments 1 (1a & 1b runner kill), 2 (with Redis command census), and 3** with one active turn at a time.
+2. **Milestone 2 — Option B Integration in OleaphDB (`oleaph-http` → `lenticel-ws`):** Reuse `lenticel-ws` + durable `SessionBootstrap` / `UpstreamCursor` to deliver outbound WebSocket sessions to deterministic Wasm Apps.
+3. **Milestone 3 — OleaphDB `PlotStore` Adapter & Level 0 Worker (`lenticel-resp` + `lenticel-lease`):** Implement Layout A `group::key` + `Bounds::new` fenced `PlotStore` (2-step fence-first `claim`, atomic Level-0 RESP command pass-through) and run **Experiments 4 and 5**.
+4. **Milestone 4 — Level 1 Turn Coordinator (`lenticel-runner`):** Ship serialized `Draft` execution (command set frozen from Exp 2), fingerprint-occurrence effect replay, `UnconsumedEffect` commit checks, `SIGKILL` + `g + 1` re-claim on failure, and ITF trace replay against [`specs/lenticel.qnt`](specs/lenticel.qnt).
+5. **Milestone 5 — Progressive Migration to Level 2 Apps (`lenticel-data` Layout B):** Route migrated events from `lenticel-ws` directly to Wasm Apps sharing Layout B (`app/<name>/\xFF<wid>`) Plots, or accessing Layout A slotted keys via `Naming::Shared`.
+
+---
+
+## 7. Engineering Rules for Implementers
+
+Every crate added to Lenticel MUST uphold the workspace gate ([`CLAUDE.md`](CLAUDE.md)) so integration into `oleaph` never requires a rewrite:
+
+- **No panics in library crates:** `unwrap`, `expect`, `panic!`, `todo!`, unchecked slice indexing (`buf[i]`), lossy `as` casts, and unchecked arithmetic (`a + b`) are denied at compile time by `[workspace.lints.clippy]`. Use `.get()`, `TryFrom`, and `.checked_add()`.
+- **Types over booleans:** `max-struct-bools = 0` and `max-fn-params-bools = 0` are enforced. Represent states, modes, and policies as `#[non_exhaustive]` enums (`EffectRecord`, `IntentOutcome`, `ReplayDecision`, `MismatchPolicy`, `AmbiguousPolicy`), never `bool` flags.
+- **Module layout:** Use `foo.rs` + `foo/`, never `mod.rs`. Keep all struct fields private; expose narrow constructors and accessors.
+- **Spec co-evolution:** Any change to fencing, draft visibility, or effect replay states in `crates/core` MUST update [`specs/lenticel.qnt`](specs/lenticel.qnt) and its scenario tests in [`specs/lenticel_test.qnt`](specs/lenticel_test.qnt) in the same pull request.
