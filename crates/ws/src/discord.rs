@@ -246,6 +246,7 @@ impl Link {
                 Ok(vec![Action::Reconnect { code: KEEP_SESSION }])
             }
             Frame::SessionLost => {
+                tracing::warn!("Discord ended the session: events since the last one are lost");
                 self.session = None;
                 Ok(vec![Action::Reconnect { code: KEEP_SESSION }])
             }
@@ -273,7 +274,13 @@ impl Link {
         match code {
             Some(code @ (4004 | 4010..=4014)) => return AfterClose::GiveUp { code },
             // Invalid sequence number, session timed out: only a new session helps.
-            Some(4007 | 4009) => self.session = None,
+            Some(code @ (4007 | 4009)) => {
+                tracing::warn!(
+                    code,
+                    "Discord ended the session: events since the last one are lost"
+                );
+                self.session = None;
+            }
             Some(_) | None => {}
         }
         AfterClose::Reconnect

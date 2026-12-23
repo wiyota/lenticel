@@ -111,6 +111,7 @@ impl Upstream {
                 Target::Resume(_) => Purpose::Resume,
             };
             let wait = self.pace.before(purpose, Instant::now().into_std());
+            tracing::info!(?purpose, ?wait, "connecting to Discord");
             tokio::select! {
                 () = sleep(wait) => {}
                 () = notices.closed() => return Stopped::ConsumerGone,
