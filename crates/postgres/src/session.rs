@@ -1,0 +1,308 @@
+//! The statements: what the Plot looks like in tables, and the fence on every write.
+
+use std::collections::BTreeMap;
+use std::error::Error as _;
+
+use lenticel_core::{
+    EffectRecord, EffectSlot, Generation, InputPos, OpenTurn, PlotError, PlotSnapshot, PlotState,
+    SessionBootstrap,
+};
+use postgres::{Client, Config, Row, Statement};
+use rustls::ClientConfig;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+/// Version of the tables and of the `postcard` encoding in their `bytea` columns.
+const FORMAT: i32 = 1;
+
+/// A server that lost power must not forget an answered write.
+const DURABLE: &str = "SELECT set_config('synchronous_commit', 'on', false)
+    WHERE current_setting('synchronous_commit') = 'off'";
+
+const TABLES_EXIST: &str = "SELECT to_regclass('lenticel.effects') IS NOT NULL";
+
+/// `slot` holds a request's URI, which can be too long for an index, hence `digest`.
+///
+/// The lock keeps two runners from creating the schema at once.
+const CREATE_TABLES: &str = "
+    SELECT pg_advisory_xact_lock(hashtextextended('lenticel schema', 0));
+    CREATE SCHEMA IF NOT EXISTS lenticel;
+    CREATE TABLE IF NOT EXISTS lenticel.plots (
+        name text PRIMARY KEY,
+        format integer NOT NULL,
+        generation bigint NOT NULL,
+        input_pos bigint NOT NULL,
+        open_turn bytea,
+        upstream_cursor bytea,
+        session_bootstrap bytea
+    );
+    CREATE TABLE IF NOT EXISTS lenticel.effects (
+        plot text NOT NULL REFERENCES lenticel.plots (name) ON DELETE CASCADE,
+        digest bytea NOT NULL,
+        slot bytea NOT NULL,
+        record bytea NOT NULL,
+        PRIMARY KEY (plot, digest)
+    );";
+
+const CLAIM: &str = "
+    INSERT INTO lenticel.plots AS plot (name, format, generation, input_pos)
+    VALUES ($1, $2, 1, 0)
+    ON CONFLICT (name) DO UPDATE SET generation = plot.generation + 1
+    RETURNING format, generation, input_pos, open_turn, upstream_cursor, session_bootstrap";
+
+const JOURNAL: &str = "SELECT slot, record FROM lenticel.effects WHERE plot = $1";
+
+const CURRENT: &str = "SELECT generation FROM lenticel.plots WHERE name = $1";
+
+const MOVE: &str = "
+    WITH fenced AS (
+        UPDATE lenticel.plots SET input_pos = $3, open_turn = $4, upstream_cursor = $5
+        WHERE name = $1 AND generation = $2
+        RETURNING name
+    ), pruned AS (
+        DELETE FROM lenticel.effects USING fenced WHERE plot = fenced.name AND $6
+    )
+    SELECT name FROM fenced";
+
+const STORE_BOOTSTRAP: &str = "
+    UPDATE lenticel.plots SET session_bootstrap = $3 WHERE name = $1 AND generation = $2";
+
+/// The shared lock makes a claim wait for this write, so that the claim reads it.
+const STORE_EFFECT: &str = "
+    INSERT INTO lenticel.effects (plot, digest, slot, record)
+    SELECT name, sha256($3::bytea), $3, $4 FROM lenticel.plots
+    WHERE name = $1 AND generation = $2 FOR SHARE
+    ON CONFLICT (plot, digest) DO UPDATE SET record = excluded.record";
+
+/// What happens to the journal when the position or the open turn changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Journal {
+    Keep,
+    Prune,
+}
+
+/// What a change of the [`PlotState`] leaves to write.
+#[derive(Debug)]
+pub(crate) enum Change {
+    /// Nothing, but the caller must still own the Plot.
+    Unchanged,
+    Moved {
+        input_pos: i64,
+        open_turn: Option<Vec<u8>>,
+        upstream_cursor: Option<Vec<u8>>,
+        journal: Journal,
+    },
+    Session(Vec<u8>),
+    Effect {
+        slot: Vec<u8>,
+        record: Vec<u8>,
+    },
+}
+
+impl Change {
+    pub(crate) fn moved(state: &PlotState, journal: Journal) -> Result<Self, PlotError> {
+        Ok(Self::Moved {
+            input_pos: stored(state.input_pos().get())?,
+            open_turn: state.open_turn_record().map(encode).transpose()?,
+            upstream_cursor: state.upstream_cursor().map(encode).transpose()?,
+            journal,
+        })
+    }
+
+    pub(crate) fn session(bootstrap: &SessionBootstrap) -> Result<Self, PlotError> {
+        encode(bootstrap).map(Self::Session)
+    }
+
+    pub(crate) fn effect(slot: &EffectSlot, record: &EffectRecord) -> Result<Self, PlotError> {
+        Ok(Self::Effect {
+            slot: encode(slot)?,
+            record: encode(record)?,
+        })
+    }
+}
+
+/// Connection to the database on behalf of the Plot `name`.
+pub(crate) struct Session {
+    client: Client,
+    name: String,
+    current: Statement,
+    moved: Statement,
+    store_bootstrap: Statement,
+    store_effect: Statement,
+}
+
+impl Session {
+    /// Connects, raises the generation of the Plot `name` and reads the state behind that fence.
+    pub(crate) fn claim(
+        config: &Config,
+        tls: ClientConfig,
+        name: String,
+    ) -> Result<(Self, PlotState, PlotSnapshot), PlotError> {
+        let mut client = config
+            .connect(MakeRustlsConnect::new(tls))
+            .map_err(|error| failed(&error))?;
+        let (snapshot, effects) = take_over(&mut client, &name)?;
+        let state = PlotState::claimed(snapshot.clone(), effects);
+        let mut prepare = |text| client.prepare(text).map_err(|error| failed(&error));
+        let (current, moved) = (prepare(CURRENT)?, prepare(MOVE)?);
+        let (store_bootstrap, store_effect) = (prepare(STORE_BOOTSTRAP)?, prepare(STORE_EFFECT)?);
+        let session = Self {
+            client,
+            name,
+            current,
+            moved,
+            store_bootstrap,
+            store_effect,
+        };
+        Ok((session, state, snapshot))
+    }
+
+    /// Writes `change` if `generation` still owns the Plot; durable when this returns.
+    pub(crate) fn write(
+        &mut self,
+        generation: Generation,
+        change: &Change,
+    ) -> Result<(), PlotError> {
+        let owner = stored(generation.get())?;
+        let written = match change {
+            Change::Unchanged => return self.verify(generation),
+            Change::Moved {
+                input_pos,
+                open_turn,
+                upstream_cursor,
+                journal,
+            } => {
+                let prune = *journal == Journal::Prune;
+                self.client.execute(
+                    &self.moved,
+                    &[
+                        &self.name,
+                        &owner,
+                        input_pos,
+                        open_turn,
+                        upstream_cursor,
+                        &prune,
+                    ],
+                )
+            }
+            Change::Session(bootstrap) => self
+                .client
+                .execute(&self.store_bootstrap, &[&self.name, &owner, bootstrap]),
+            Change::Effect { slot, record } => self
+                .client
+                .execute(&self.store_effect, &[&self.name, &owner, slot, record]),
+        }
+        .map_err(|error| failed(&error))?;
+        if written == 0 {
+            return self.verify(generation).and_then(|()| {
+                Err(PlotError::Backend(
+                    "the owner's write changed nothing".to_owned(),
+                ))
+            });
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, attempted: Generation) -> Result<(), PlotError> {
+        let row = self
+            .client
+            .query_opt(&self.current, &[&self.name])
+            .map_err(|error| failed(&error))?;
+        let current = row
+            .map(|found| column(&found, "generation").and_then(generation_of))
+            .transpose()?;
+        if current == Some(attempted) {
+            return Ok(());
+        }
+        Err(PlotError::StaleGeneration { attempted, current })
+    }
+}
+
+fn take_over(
+    client: &mut Client,
+    name: &str,
+) -> Result<(PlotSnapshot, BTreeMap<EffectSlot, EffectRecord>), PlotError> {
+    let database = |error: postgres::Error| failed(&error);
+    client.batch_execute(DURABLE).map_err(database)?;
+    // The statement after the raised generation has to see what the last owner wrote before it.
+    let mut work = client
+        .build_transaction()
+        .isolation_level(postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .map_err(database)?;
+    let exist: bool = work
+        .query_one(TABLES_EXIST, &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(database)?;
+    if !exist {
+        work.batch_execute(CREATE_TABLES).map_err(database)?;
+    }
+    let plot = work.query_one(CLAIM, &[&name, &FORMAT]).map_err(database)?;
+    let format: i32 = column(&plot, "format")?;
+    if format != FORMAT {
+        return Err(PlotError::Backend(format!(
+            "plot '{name}' has format {format}, this version reads {FORMAT}"
+        )));
+    }
+    let journal = work.query(JOURNAL, &[&name]).map_err(database)?;
+    let effects = journal
+        .iter()
+        .map(|row| Ok((decode(row, "slot")?, decode(row, "record")?)))
+        .collect::<Result<_, PlotError>>()?;
+    let input_pos = u64::try_from(column::<i64>(&plot, "input_pos")?)
+        .map_err(|error| PlotError::Backend(error.to_string()))?;
+    let snapshot = PlotSnapshot::new(
+        generation_of(column(&plot, "generation")?)?,
+        InputPos::new(input_pos),
+        decode_null::<OpenTurn>(&plot, "open_turn")?,
+    )
+    .with_session_state(
+        decode_null(&plot, "session_bootstrap")?,
+        decode_null(&plot, "upstream_cursor")?,
+    );
+    work.commit().map_err(database)?;
+    Ok((snapshot, effects))
+}
+
+fn generation_of(raw: i64) -> Result<Generation, PlotError> {
+    u64::try_from(raw)
+        .ok()
+        .and_then(Generation::from_raw)
+        .ok_or_else(|| PlotError::Backend(format!("stored generation {raw}")))
+}
+
+fn stored(number: u64) -> Result<i64, PlotError> {
+    i64::try_from(number).map_err(|error| PlotError::Backend(error.to_string()))
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, PlotError> {
+    postcard::to_stdvec(value).map_err(|error| PlotError::Backend(error.to_string()))
+}
+
+fn column<'row, T: postgres::types::FromSql<'row>>(
+    row: &'row Row,
+    name: &str,
+) -> Result<T, PlotError> {
+    row.try_get(name).map_err(|error| failed(&error))
+}
+
+fn decode_null<T: DeserializeOwned>(row: &Row, name: &str) -> Result<Option<T>, PlotError> {
+    column::<Option<&[u8]>>(row, name)?
+        .map(postcard::from_bytes)
+        .transpose()
+        .map_err(|error| PlotError::Backend(format!("{name}: {error}")))
+}
+
+fn decode<T: DeserializeOwned>(row: &Row, name: &str) -> Result<T, PlotError> {
+    decode_null(row, name)?.ok_or_else(|| PlotError::Backend(format!("{name} is null")))
+}
+
+/// Keeps the cause: the client's own message is only "db error" or "error connecting to server".
+fn failed(error: &postgres::Error) -> PlotError {
+    PlotError::Backend(
+        error
+            .source()
+            .map_or_else(|| error.to_string(), |cause| format!("{error}: {cause}")),
+    )
+}

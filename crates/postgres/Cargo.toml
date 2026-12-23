@@ -1,0 +1,26 @@
+[package]
+name = "lenticel-postgres"
+description = "Plot kept in the program's own PostgreSQL database."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+lenticel-core = { workspace = true, features = ["serde"] }
+postcard.workspace = true
+postgres.workspace = true
+rustls.workspace = true
+serde.workspace = true
+tokio-postgres-rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

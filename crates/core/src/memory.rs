@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 
 use crate::draft::{DraftArithError, KeyExpiry, WriteOp, WriteOpRef, parse_decimal_i64};
-use crate::effect::{EffectRecord, EffectSlot, IntentOutcome, RecordedOutcome};
+use crate::effect::{EffectSlot, IntentOutcome, RecordedOutcome};
 use crate::fence::{Generation, InputPos, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
 use crate::plot::{
     CursorAdvance, FencedCommand, FencedReply, PlotError, PlotSnapshot, PlotStore, TurnCommit,
 };
-use crate::turn::{OpenTurn, OpenedTurn, TurnTrigger};
+use crate::state::PlotState;
+use crate::turn::{OpenedTurn, TurnTrigger};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredValue {
@@ -23,14 +24,8 @@ struct StoredValue {
 /// killed runner processes.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryPlot {
-    generation: Option<Generation>,
-    input_pos: InputPos,
-    open_turn: Option<OpenTurn>,
-    session_bootstrap: Option<SessionBootstrap>,
-    upstream_cursor: Option<UpstreamCursor>,
+    state: PlotState,
     data: BTreeMap<Vec<u8>, StoredValue>,
-    /// Journal of `open_turn`; empty when no turn is open.
-    effects: BTreeMap<EffectSlot, EffectRecord>,
 }
 
 impl MemoryPlot {
@@ -43,77 +38,19 @@ impl MemoryPlot {
     /// Current generation of the Plot, or `None` before the first [`PlotStore::claim`].
     #[must_use]
     pub const fn current_generation(&self) -> Option<Generation> {
-        self.generation
+        self.state.generation()
     }
 
     /// Last durably committed logical input stream position.
     #[must_use]
     pub const fn committed_pos(&self) -> InputPos {
-        self.input_pos
+        self.state.input_pos()
     }
 
     /// Recorded [`KeyExpiry`] of `key` in committed storage.
     #[must_use]
     pub fn committed_expiry(&self, key: &[u8]) -> Option<KeyExpiry> {
         self.data.get(key).map(|entry| entry.expiry)
-    }
-
-    fn verify_owner(&self, attempted: Generation) -> Result<(), PlotError> {
-        if self.generation == Some(attempted) {
-            Ok(())
-        } else {
-            Err(PlotError::StaleGeneration {
-                attempted,
-                current: self.generation,
-            })
-        }
-    }
-
-    fn verify_position(&self, attempted: Generation, expected: InputPos) -> Result<(), PlotError> {
-        self.verify_owner(attempted)?;
-        if self.input_pos == expected {
-            Ok(())
-        } else {
-            Err(PlotError::PositionMismatch {
-                expected,
-                actual: self.input_pos,
-            })
-        }
-    }
-
-    /// Checks that `turn` is the turn `generation` itself opened, so its journal was handed over.
-    fn verify_opened(&self, generation: Generation, turn: TurnId) -> Result<&OpenTurn, PlotError> {
-        self.open_turn
-            .as_ref()
-            .filter(|open| open.turn() == turn && open.opened_by() == generation)
-            .ok_or(PlotError::TurnNotOpen { turn })
-    }
-
-    /// Frees the position after `input_pos`, returning the dead turn that held it.
-    fn discard_abandoned(&mut self, generation: Generation) -> Result<Option<OpenTurn>, PlotError> {
-        if let Some(open) = &self.open_turn
-            && !open.is_abandoned(generation, self.session_bootstrap.as_ref())
-        {
-            return Err(PlotError::TurnStillOpen { turn: open.turn() });
-        }
-        Ok(self.close_turn())
-    }
-
-    fn close_turn(&mut self) -> Option<OpenTurn> {
-        self.effects.clear();
-        self.open_turn.take()
-    }
-
-    const fn validate_cursor_epoch(&self, cursor: &UpstreamCursor) -> Result<(), PlotError> {
-        if let Some(boot) = &self.session_bootstrap
-            && cursor.session_epoch() != boot.session_epoch()
-        {
-            return Err(PlotError::SessionEpochViolation {
-                active_epoch: boot.session_epoch(),
-                attempted_epoch: cursor.session_epoch(),
-            });
-        }
-        Ok(())
     }
 
     fn resolve_expiry(&self, key: &[u8], requested: KeyExpiry) -> KeyExpiry {
@@ -140,20 +77,11 @@ impl MemoryPlot {
 
 impl PlotStore for MemoryPlot {
     fn claim(&mut self) -> Result<PlotSnapshot, PlotError> {
-        let next_gen = match self.generation {
-            None => Generation::INITIAL,
-            Some(current) => current.next().map_err(|_| PlotError::GenerationOverflow)?,
-        };
-        // Fence FIRST, then snapshot state.
-        self.generation = Some(next_gen);
-        Ok(
-            PlotSnapshot::new(next_gen, self.input_pos, self.open_turn.clone())
-                .with_session_state(self.session_bootstrap.clone(), self.upstream_cursor.clone()),
-        )
+        self.state.claim()
     }
 
     fn verify_generation(&self, generation: Generation) -> Result<(), PlotError> {
-        self.verify_owner(generation)
+        self.state.verify_owner(generation)
     }
 
     fn open_turn(
@@ -162,31 +90,7 @@ impl PlotStore for MemoryPlot {
         expected_pos: InputPos,
         trigger: TurnTrigger,
     ) -> Result<OpenedTurn, PlotError> {
-        self.verify_position(generation, expected_pos)?;
-        if let TurnTrigger::Upstream(event) = &trigger {
-            self.validate_cursor_epoch(event)?;
-        }
-        let turn = TurnId::after(expected_pos).map_err(|_| PlotError::GenerationOverflow)?;
-        let same_event = self
-            .open_turn
-            .as_ref()
-            .filter(|open| *open.trigger() == trigger)
-            .map(OpenTurn::attempts);
-        let (earlier, abandoned) = match same_event {
-            Some(attempts) => (attempts, None),
-            None => (0, self.discard_abandoned(generation)?),
-        };
-        let attempts = earlier
-            .checked_add(1)
-            .ok_or(PlotError::GenerationOverflow)?;
-        let current = OpenTurn::new(turn, trigger, generation, attempts);
-        self.open_turn = Some(current.clone());
-        let prior_effects = self
-            .effects
-            .iter()
-            .map(|(slot, record)| ((slot.key().clone(), slot.occurrence()), record.clone()))
-            .collect();
-        Ok(OpenedTurn::new(current, prior_effects, abandoned))
+        self.state.open_turn(generation, expected_pos, trigger)
     }
 
     fn save_session_bootstrap(
@@ -194,32 +98,7 @@ impl PlotStore for MemoryPlot {
         generation: Generation,
         bootstrap: &SessionBootstrap,
     ) -> Result<(), PlotError> {
-        self.verify_owner(generation)?;
-        if let Some(existing) = &self.session_bootstrap {
-            if bootstrap.session_epoch() < existing.session_epoch() {
-                return Err(PlotError::SessionEpochViolation {
-                    active_epoch: existing.session_epoch(),
-                    attempted_epoch: bootstrap.session_epoch(),
-                });
-            }
-            if bootstrap.session_epoch() == existing.session_epoch()
-                && bootstrap.initial_cursor() != existing.initial_cursor()
-            {
-                return Err(PlotError::SessionEpochViolation {
-                    active_epoch: existing.session_epoch(),
-                    attempted_epoch: bootstrap.session_epoch(),
-                });
-            }
-        }
-        if let Some(open) = &self.open_turn
-            && open.opened_by() == generation
-            && let TurnTrigger::Upstream(event) = open.trigger()
-            && event.session_epoch() != bootstrap.session_epoch()
-        {
-            return Err(PlotError::TurnStillOpen { turn: open.turn() });
-        }
-        self.session_bootstrap = Some(bootstrap.clone());
-        Ok(())
+        self.state.save_session_bootstrap(generation, bootstrap)
     }
 
     fn advance_level0_cursor(
@@ -228,12 +107,8 @@ impl PlotStore for MemoryPlot {
         advance: CursorAdvance,
         cursor: &UpstreamCursor,
     ) -> Result<(), PlotError> {
-        self.verify_position(generation, advance.expected_pos())?;
-        self.validate_cursor_epoch(cursor)?;
-        let _abandoned = self.discard_abandoned(generation)?;
-        self.upstream_cursor = Some(cursor.clone());
-        self.input_pos = advance.next_pos();
-        Ok(())
+        self.state
+            .advance_level0_cursor(generation, advance, cursor)
     }
 
     fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>, PlotError> {
@@ -245,13 +120,7 @@ impl PlotStore for MemoryPlot {
         generation: Generation,
         slot: EffectSlot,
     ) -> Result<IntentOutcome, PlotError> {
-        self.verify_owner(generation)?;
-        let _open = self.verify_opened(generation, slot.turn())?;
-        if let Some(existing) = self.effects.get(&slot) {
-            return Ok(IntentOutcome::AlreadyRecorded(existing.clone()));
-        }
-        let _previous = self.effects.insert(slot, EffectRecord::InFlight);
-        Ok(IntentOutcome::RecordedNew)
+        self.state.record_intent(generation, slot)
     }
 
     fn prepare_ambiguous_retry(
@@ -259,13 +128,7 @@ impl PlotStore for MemoryPlot {
         generation: Generation,
         slot: &EffectSlot,
     ) -> Result<(), PlotError> {
-        self.verify_owner(generation)?;
-        match self.effects.get(slot) {
-            Some(EffectRecord::InFlight) => Ok(()),
-            Some(EffectRecord::Completed { .. }) | None => {
-                Err(PlotError::NotInFlight { slot: slot.clone() })
-            }
-        }
+        self.state.prepare_ambiguous_retry(generation, slot)
     }
 
     fn record_outcome(
@@ -274,35 +137,11 @@ impl PlotStore for MemoryPlot {
         slot: &EffectSlot,
         outcome: RecordedOutcome,
     ) -> Result<(), PlotError> {
-        self.verify_owner(generation)?;
-        if !self.effects.contains_key(slot) {
-            return Err(PlotError::MissingIntent { slot: slot.clone() });
-        }
-        let _previous = self
-            .effects
-            .insert(slot.clone(), EffectRecord::Completed { outcome });
-        Ok(())
+        self.state.record_outcome(generation, slot, outcome)
     }
 
     fn commit_turn(&mut self, commit: &TurnCommit<'_>) -> Result<(), PlotError> {
-        self.verify_position(commit.generation(), commit.expected_pos())?;
-        let open = self.verify_opened(commit.generation(), commit.turn())?;
-        if !open.trigger().matches_origin(commit.origin()) {
-            return Err(PlotError::TurnNotOpen {
-                turn: commit.turn(),
-            });
-        }
-        if let TurnOrigin::Upstream(cursor) = commit.origin() {
-            self.validate_cursor_epoch(cursor)?;
-        }
-        if let Some(unconsumed) = self.effects.keys().find(|slot| {
-            let probe = (slot.key().clone(), slot.occurrence());
-            !commit.consumed().contains(&probe)
-        }) {
-            return Err(PlotError::UnconsumedEffect {
-                slot: unconsumed.clone(),
-            });
-        }
+        self.state.commit_turn(commit)?;
         for op in commit.draft().ops() {
             match op {
                 WriteOpRef::Put { key, value, expiry } => {
@@ -313,14 +152,6 @@ impl PlotStore for MemoryPlot {
                 }
             }
         }
-        match commit.origin() {
-            TurnOrigin::Upstream(cursor) => {
-                self.upstream_cursor = Some(cursor.clone());
-            }
-            TurnOrigin::Internal => {}
-        }
-        self.input_pos = commit.next_pos();
-        let _committed = self.close_turn();
         Ok(())
     }
 
@@ -331,21 +162,8 @@ impl PlotStore for MemoryPlot {
         advance: CursorAdvance,
         origin: TurnOrigin<'_>,
     ) -> Result<(), PlotError> {
-        self.verify_position(generation, advance.expected_pos())?;
-        if !self
-            .open_turn
-            .as_ref()
-            .is_some_and(|open| open.turn() == turn && open.trigger().matches_origin(origin))
-        {
-            return Err(PlotError::TurnNotOpen { turn });
-        }
-        if let TurnOrigin::Upstream(cursor) = origin {
-            self.validate_cursor_epoch(cursor)?;
-            self.upstream_cursor = Some(cursor.clone());
-        }
-        self.input_pos = advance.next_pos();
-        let _skipped = self.close_turn();
-        Ok(())
+        self.state
+            .skip_poison_turn(generation, turn, advance, origin)
     }
 
     fn execute_fenced(
@@ -353,7 +171,7 @@ impl PlotStore for MemoryPlot {
         generation: Generation,
         command: &FencedCommand,
     ) -> Result<FencedReply, PlotError> {
-        self.verify_owner(generation)?;
+        self.state.verify_owner(generation)?;
         match command {
             FencedCommand::Write(WriteOp::Put { key, value, expiry }) => {
                 self.put_resolved(key.clone(), value.clone(), *expiry);
@@ -397,6 +215,7 @@ mod tests {
         EffectKey, EffectOccurrence, FailureKind, RecordedResponse, ReplayDecision,
         decide_turn_replay,
     };
+    use crate::turn::OpenTurn;
 
     fn sample_key(path: &str, tag: u8) -> EffectKey {
         EffectKey::new("POST", path, [tag; 32])
