@@ -27,30 +27,87 @@ function isCounted(type, trigger) {
 /** Node.js reports a cleared timer only when the event loop turns, so a waiting turn turns it. */
 const POLL_MS = 5;
 
-/** A timer that repeats or was unref'd is background work, not part of the turn. */
-const isBackground = ({ timer }) =>
-  timer !== null && (timer._repeat != null || timer.hasRef?.() === false);
+/** How long a turn has to do nothing but wait before it is over without what it waits for. */
+const PATIENCE_MS = 1000;
+/** The longest timer that the turn waits for. */
+const LONGEST_SLEEP_MS = 5000;
+
+/** How a turn depends on a piece of unfinished work. */
+const Part = Object.freeze({
+  /** It ends by itself, so the turn lasts at least as long. */
+  BUSY: 'busy',
+  /** It may wait for an event that only comes in another turn, such as an answer to a question. */
+  WAITING: 'waiting',
+  /** It has nothing to do with the turn. */
+  BACKGROUND: 'background',
+});
+
+function partOf({ type, timer }) {
+  if (type === 'PROMISE') return Part.WAITING;
+  if (timer === null) return Part.BUSY;
+  // A timer that repeats or was unref'd is background work.
+  if (timer._repeat != null || timer.hasRef?.() === false) return Part.BACKGROUND;
+  // So is a long one: libraries set many as timeouts. Code that awaits one is still waiting.
+  return timer._idleTimeout > LONGEST_SLEEP_MS ? Part.BACKGROUND : Part.BUSY;
+}
 
 class Turn {
+  /** Unfinished work by its async id. */
+  #pending = new Map();
+  /** Connections on which a request has no answer yet. */
+  #asking = new Set();
+  #lastActive = performance.now();
+
   /** @param {string} id */
   constructor(id) {
     this.id = id;
-    /** Unfinished work by its async id. */
-    this.pending = new Map();
     this.waiter = null;
     this.poll = null;
   }
 
+  started(id, work) {
+    this.#pending.set(id, work);
+    this.#lastActive = performance.now();
+  }
+
+  finished(id) {
+    this.#pending.delete(id);
+    this.#lastActive = performance.now();
+  }
+
+  typeOf(id) {
+    return this.#pending.get(id)?.type;
+  }
+
+  asks(socket) {
+    this.#asking.add(socket);
+  }
+
+  answered(socket) {
+    if (this.#asking.delete(socket)) this.#lastActive = performance.now();
+  }
+
   isIdle() {
-    for (const work of this.pending.values()) if (!isBackground(work)) return false;
-    return true;
+    if (this.#asking.size > 0) return false;
+    let isWaiting = false;
+    for (const work of this.#pending.values()) {
+      const part = partOf(work);
+      if (part === Part.BUSY) return false;
+      isWaiting ||= part === Part.WAITING;
+    }
+    return !isWaiting || performance.now() - this.#lastActive >= PATIENCE_MS;
   }
 }
 
 class Turns {
+  /** The turn whose event caused the running code. It may be over by now. */
   #context = new AsyncLocalStorage();
   /** Turn of each unfinished piece of work. */
   #owners = new Map();
+  /** Turn of each connection on which a request has no answer yet. */
+  #asking = new WeakMap();
+  /** Connections that bring events. */
+  #sources = new WeakSet();
   /** Work caused by events outside of a turn, such as the program's start, has no turn. */
   #current = null;
 
@@ -58,13 +115,13 @@ class Turns {
     const finished = (id) => this.#finished(id);
     createHook({
       init: (id, type, trigger, resource) => {
-        const turn = this.#context.getStore();
+        const turn = this.#cause();
         if (!turn || !isCounted(type, trigger)) return;
         this.#owners.set(id, turn);
-        turn.pending.set(id, { type, timer: type === 'Timeout' ? resource : null });
+        turn.started(id, { type, timer: type === 'Timeout' ? resource : null });
       },
       after: (id) => {
-        const type = this.#owners.get(id)?.pending.get(id)?.type;
+        const type = this.#owners.get(id)?.typeOf(id);
         if (ENDS_WITH_CALLBACK.has(type)) finished(id);
       },
       promiseResolve: finished,
@@ -72,8 +129,51 @@ class Turns {
     }).enable();
   }
 
+  /**
+   * The turn that new work belongs to, if any.
+   *
+   * What an earlier turn left waiting goes on because of a later event, so it
+   * is part of the turn that is open now.
+   */
+  #cause() {
+    return this.#context.getStore() && this.#current;
+  }
+
+  /** Watches all other connections that the program opens: a request lasts until data comes back. */
+  watch(Socket) {
+    const turns = this;
+    const { _writeGeneric: write, push, _destroy: destroy } = Socket.prototype;
+    const answered = (socket) => {
+      const turn = turns.#asking.get(socket);
+      turns.#asking.delete(socket);
+      turn?.answered(socket);
+      return turn;
+    };
+    Socket.prototype._writeGeneric = function lenticelWrite(...args) {
+      const turn = turns.#cause();
+      // Standard output is a socket too, but one that never answers.
+      if (turn && this.readable && this.server == null && !turns.#sources.has(this)) {
+        answered(this);
+        turns.#asking.set(this, turn);
+        turn.asks(this);
+      }
+      return write.apply(this, args);
+    };
+    Socket.prototype.push = function lenticelPush(...args) {
+      const turn = answered(this);
+      if (!turn) return push.apply(this, args);
+      // What the program does with the answer belongs to the turn that asked.
+      return turns.#context.run(turn, () => push.apply(this, args));
+    };
+    Socket.prototype._destroy = function lenticelDestroy(...args) {
+      answered(this);
+      return destroy.apply(this, args);
+    };
+  }
+
   /** Everything that `socket` receives from now on belongs to the turn open at that moment. */
   follow(socket) {
+    this.#sources.add(socket);
     const { push } = socket;
     const context = this.#context;
     const current = () => this.#current;
@@ -99,7 +199,7 @@ class Turns {
     const turn = this.#owners.get(id);
     if (!turn) return;
     this.#owners.delete(id);
-    turn.pending.delete(id);
+    turn.finished(id);
     this.#check(turn);
   }
 

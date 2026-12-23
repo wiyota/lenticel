@@ -12,6 +12,7 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { Turns } = require('../turns.cjs');
 
 const turns = new Turns();
+turns.watch(net.Socket);
 
 /** Runs `handler` as if `event` arrived in a turn; resolves to when it was found to be over. */
 async function turn(id, handler) {
@@ -81,19 +82,42 @@ test('a turn is over at once when its last timer is cleared', async () => {
   assert.ok(took < 100, `${took} ms`);
 });
 
-test('a turn waits for an answer on a connection that was already open', async () => {
-  const server = createServer((_, response) => setTimeout(() => response.end('ok'), 50));
+test('a turn waits for a slow answer on a connection that was already open', async () => {
+  const server = createServer((request, response) => {
+    setTimeout(() => response.end('ok'), Number(request.url.slice(1)));
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const url = `http://127.0.0.1:${server.address().port}/`;
-  await (await fetch(url)).text();
+  const url = `http://127.0.0.1:${server.address().port}`;
+  await (await fetch(`${url}/0`)).text();
   let answer;
   await turn('4', async () => {
-    answer = await (await fetch(url)).text();
+    answer = await (await fetch(`${url}/1500`)).text();
   });
   assert.equal(answer, 'ok');
   server.closeAllConnections();
   server.close();
+});
+
+test('a turn does not wait for an event that comes later', async () => {
+  let click;
+  let seen = false;
+  const asked = await turn('8', async () => {
+    setTimeout(() => {}, 60_000).unref();
+    await new Promise((done) => { click = done; });
+    await sleep(100);
+    seen = true;
+  });
+  assert.ok(asked >= 900 && asked < 2000, `${asked} ms`);
+  await turn('9', () => click());
+  assert.ok(seen, 'the rest belongs to the turn of the click');
+});
+
+test('a turn does not wait for a timer that is far away', async () => {
+  let timer;
+  const took = await turn('10', () => { timer = setTimeout(() => {}, 60_000); });
+  clearTimeout(timer);
+  assert.ok(took < 100, `${took} ms`);
 });
 
 /** Runs a program with the preload and returns what it printed. */
@@ -153,6 +177,7 @@ test('the runner learns over the control socket when a turn is over', async () =
     socket.on('data', async (data) => {
       if (String(data) === 'stop') return socket.destroy();
       await new Promise((done) => setTimeout(done, 50));
+      // Standard output is a socket here. It never answers.
       console.log('handled', String(data));
     });
   `, { LENTICEL_EVENTS: `events.example.com=${at(events)}`, LENTICEL_CONTROL: at(control) });
