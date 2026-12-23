@@ -81,7 +81,7 @@ class TurnEnds(unittest.TestCase):
         control, control_at = listen()
         self.program = start(
             """
-import asyncio
+import asyncio, os, random, secrets, uuid
 async def child(name):
     await asyncio.sleep(0.1)
     print('child', name, flush=True)
@@ -102,6 +102,13 @@ async def fetch(port):
 async def background():
     while True:
         await asyncio.sleep(0.01)
+        values()
+def values():
+    return random.random(), random.choice(range(10**9)), random.gauss(), os.urandom(4), secrets.token_hex(4), uuid.uuid4()
+async def draw():
+    first = values()
+    await asyncio.sleep(0.1)
+    print(first, values(), flush=True)
 async def main():
     keep = asyncio.create_task(background())
     reader, writer = await asyncio.open_connection('events.example.com', 80)
@@ -117,6 +124,8 @@ async def main():
                 await asyncio.sleep(0)
                 await asyncio.sleep(0.02)
             await asyncio.sleep(0)
+        elif line == b'draw\\n':
+            asyncio.create_task(draw())
         elif line != b'nothing\\n':
             asyncio.create_task(handle(line.decode().strip()))
 asyncio.run(main())
@@ -135,8 +144,12 @@ asyncio.run(main())
         self.runner.settimeout(20)
 
     def turn(self, name: str, event: str) -> float:
-        """Runs one turn and returns how long the runner had to wait for its end."""
+        """Runs one turn and returns how long the runner had to wait for its end.
+
+        The seed can follow the name.
+        """
         self.runner.sendall(f"begin {name}\n".encode())
+        name = name.split()[0]
         self.assertEqual(self.reports.readline(), f"begun {name}\n")
         self.source.sendall(f"{event}\n".encode())
         time.sleep(0.02)
@@ -179,6 +192,16 @@ asyncio.run(main())
         port = address.rpartition(":")[2]
         self.assertGreater(self.turn("1", f"fetch {port}"), 1.4)
         self.assertEqual(self.program.stdout.readline(), "fetched !\n")
+
+    def draw(self, turn: str) -> str:
+        self.turn(turn, "draw")
+        return self.program.stdout.readline()
+
+    def test_an_event_draws_the_same_random_values_again(self):
+        first = self.draw(f"1 {'01' * 32}")
+        self.assertNotEqual(self.draw(f"2 {'02' * 32}"), first)
+        self.assertEqual(self.draw(f"3 {'01' * 32}"), first)
+        self.assertNotEqual(self.draw("4"), self.draw("5"))
 
     def test_the_program_dies_with_the_runner(self):
         self.reports.close()

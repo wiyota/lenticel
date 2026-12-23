@@ -19,6 +19,8 @@ import time
 import weakref
 from asyncio import base_events, base_subprocess, events, futures, selector_events
 
+from .chance import Chance
+
 # How long tasks have to do nothing but wait before the turn is over without them.
 PATIENCE = 1.0
 # Longest sleep of a task that the turn waits for.
@@ -28,8 +30,9 @@ LONGEST_SLEEP = 5.0
 class Turn:
     """The unfinished work of one turn."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, seed: str | None) -> None:
         self.name = name
+        self.chance = None if seed is None else Chance(seed)
         # Tasks may turn out to wait for another event. Other work ends by itself.
         self.tasks: set[int] = set()
         self.busy: set[int] = set()
@@ -74,12 +77,12 @@ class Turns:
         # By id, because timer handles are equal when their times are.
         self._handles: dict[int, tuple[Turn, weakref.ref]] = {}
 
-    def begin(self, name: str) -> None:
+    def begin(self, name: str, seed: str | None = None) -> None:
         """Events that arrive from now on belong to turn `name`."""
         with self._lock:
             if self._current is not None:
                 self._current.is_past = True
-            self._current = Turn(name)
+            self._current = Turn(name, seed)
 
     def when_idle(self, name: str, done) -> None:
         """Calls `done` once all work of turn `name` is over."""
@@ -90,6 +93,11 @@ class Turns:
             turn.waiter = done
             self._check(turn)
         self._check_later(turn)
+
+    def chance(self) -> Chance | None:
+        """The random values of the turn whose code is running."""
+        turn = self._cause_now()
+        return None if turn is None else turn.chance
 
     def _check_later(self, turn: Turn) -> None:
         """Checks until the turn is over, because a turn that waits causes nothing."""

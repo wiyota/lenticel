@@ -419,7 +419,8 @@ impl<'a> Life<'a> {
             .ok_or(Death::Final(Stopped::Quarantined(turn)))?;
         ports.effects.begin(effects);
         tracing::debug!(%turn, attempt = opened.attempts(), "turn opened");
-        ports.control.begin(turn).await?;
+        let seed = self.worker.seed(event.text());
+        ports.control.begin(turn, seed).await?;
         self.running = Some(Running {
             turn,
             event: event.clone(),

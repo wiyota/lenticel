@@ -2,7 +2,7 @@
 
 import os
 
-from . import control, redirect, turns
+from . import chance, control, redirect, turns
 
 
 def install() -> None:
@@ -14,4 +14,5 @@ def install() -> None:
     if address := os.environ.get("LENTICEL_CONTROL"):
         tracker = turns.Turns()
         tracker.install(redirect.is_event_socket)
+        chance.install(tracker.chance)
         control.attach(address, tracker)
