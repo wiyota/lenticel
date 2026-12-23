@@ -35,8 +35,8 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   `KeyExpiry`, `Draft`, `RecordedOutcome`, `EffectRecord`, `IntentOutcome`,
   `ReplayDecision`, `FencedCommand`, `TurnCommit`, `PlotStore`) and the
   reference in-memory `MemoryPlot`.
-- [`crates/ws`](crates/ws): Connection port. Has the Discord Gateway session as a state
-  machine without sockets; the socket driver is not there yet.
+- [`crates/ws`](crates/ws): Connection port. Keeps a Discord Gateway session connected;
+  the server for the container's side is not there yet.
 - [`crates/harness`](crates/harness): Test bench for the falsification
   experiments. `lenticel-plotd` keeps a `MemoryPlot` in its own process, so it
   outlives runners killed by an experiment.
