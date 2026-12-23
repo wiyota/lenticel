@@ -11,9 +11,16 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+fastrand.workspace = true
+futures-util.workspace = true
 lenticel-core.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
