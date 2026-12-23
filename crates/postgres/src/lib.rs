@@ -21,7 +21,6 @@ mod program;
 mod session;
 mod sql;
 mod statement;
-mod tls;
 mod translate;
 
 pub use plot::PostgresPlot;

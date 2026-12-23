@@ -10,11 +10,9 @@ use std::ops::Range;
 use hyper::body::Bytes;
 use hyper::header::{self, HeaderMap};
 use jiff::Timestamp;
-use lenticel_core::EffectSlot;
+use lenticel_core::{EffectSlot, without_now};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
-
-use crate::moment::without_now;
 
 /// Part of a multipart body that holds the JSON object.
 const JSON_PART: &[u8] = b"name=\"payload_json\"";

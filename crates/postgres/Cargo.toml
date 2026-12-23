@@ -15,6 +15,7 @@ bytes.workspace = true
 fallible-iterator = "0.2"
 fastrand.workspace = true
 lenticel-core = { workspace = true, features = ["serde"] }
+lenticel-tls.workspace = true
 postcard.workspace = true
 postgres.workspace = true
 postgres-protocol.workspace = true
@@ -24,7 +25,6 @@ tokio.workspace = true
 tokio-postgres-rustls.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
-webpki-roots.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

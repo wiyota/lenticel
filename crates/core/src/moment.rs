@@ -21,7 +21,8 @@ const DATE_AND_TIME: usize = 19;
 ///
 /// Knows ISO 8601 dates with a time, in UTC unless they say otherwise, and
 /// seconds and milliseconds since 1970.
-pub(crate) fn without_now(text: &[u8], now: Timestamp) -> Cow<'_, [u8]> {
+#[must_use]
+pub fn without_now(text: &[u8], now: Timestamp) -> Cow<'_, [u8]> {
     let mut kept = Vec::new();
     let mut copied = 0;
     let mut at = 0;

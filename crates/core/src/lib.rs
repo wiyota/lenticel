@@ -13,6 +13,7 @@ mod draft;
 mod effect;
 mod fence;
 mod memory;
+mod moment;
 mod plot;
 mod state;
 mod turn;
@@ -28,6 +29,7 @@ pub use fence::{
     TurnOverflow, UpstreamCursor,
 };
 pub use memory::MemoryPlot;
+pub use moment::without_now;
 pub use plot::{
     CursorAdvance, FencedCommand, FencedReply, PlotError, PlotSnapshot, PlotStore, TurnCommit,
 };

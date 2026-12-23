@@ -29,8 +29,14 @@ jobs:
         ports:
           - 5432:5432
         options: --health-cmd pg_isready --health-interval 2s --health-retries 15
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 15
     env:
       LENTICEL_TEST_POSTGRES: postgres://postgres:test@127.0.0.1/postgres?sslmode=disable
+      LENTICEL_TEST_REDIS: redis://127.0.0.1:6379
     steps:
       - uses: actions/checkout@v7
       # rust-toolchain.toml is the only toolchain definition.

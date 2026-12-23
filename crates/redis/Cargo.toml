@@ -1,0 +1,33 @@
+[package]
+name = "lenticel-redis"
+description = "Redis for a program whose commands are answered the same way when a turn runs again."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytes.workspace = true
+jiff.workspace = true
+lenticel-core.workspace = true
+lenticel-tls.workspace = true
+percent-encoding.workspace = true
+rustls.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+fastrand.workspace = true
+proptest.workspace = true
+redis = { version = "1", default-features = false, features = ["script"] }
+
+[lints]
+workspace = true
