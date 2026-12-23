@@ -42,6 +42,7 @@ async function handle({ content }) {
   await sleep(5);
 }
 
+writeFileSync(`${process.env.MARKS}/pid`, String(process.pid));
 const { url } = await (await fetch(`${API}/gateway/bot`)).json();
 const socket = new WebSocket(url);
 socket.addEventListener('message', ({ data }) => {
