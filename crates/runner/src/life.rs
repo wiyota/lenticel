@@ -80,7 +80,9 @@ enum Gateway {
     /// Connected; `Waiting` for a session to start from once it identified.
     Greeted(GuestConnection),
     Waiting(GuestConnection),
-    /// It got `READY` and takes events.
+    /// It is being sent `READY` and what follows.
+    Starting(GuestConnection),
+    /// It has dispatched all of that and takes events.
     Live(GuestConnection),
 }
 
@@ -88,9 +90,18 @@ impl Gateway {
     const fn connection(&mut self) -> Option<&mut GuestConnection> {
         match self {
             Self::Absent => None,
-            Self::Greeted(connection) | Self::Waiting(connection) | Self::Live(connection) => {
-                Some(connection)
-            }
+            Self::Greeted(connection)
+            | Self::Waiting(connection)
+            | Self::Starting(connection)
+            | Self::Live(connection) => Some(connection),
+        }
+    }
+
+    /// The connection, once its session has started.
+    const fn session(&mut self) -> Option<&mut GuestConnection> {
+        match self {
+            Self::Starting(connection) | Self::Live(connection) => Some(connection),
+            Self::Absent | Self::Greeted(_) | Self::Waiting(_) => None,
         }
     }
 }
@@ -274,8 +285,12 @@ impl<'a> Life<'a> {
         ports: &mut Ports,
         source: &mut Source,
     ) -> Result<(), Death> {
-        if let GuestEvent::Reached(turn) = event {
-            return Ok(ports.control.wait(turn).await?);
+        if let GuestEvent::Reached(probe) = event {
+            if self.running.is_some() {
+                return Ok(ports.control.wait(probe).await?);
+            }
+            self.started(ports);
+            return Ok(());
         }
         match event {
             GuestEvent::Identified(identify) => {
@@ -283,6 +298,7 @@ impl<'a> Life<'a> {
                 ports.gateway = match std::mem::replace(&mut ports.gateway, Gateway::Absent) {
                     Gateway::Greeted(connection)
                     | Gateway::Waiting(connection)
+                    | Gateway::Starting(connection)
                     | Gateway::Live(connection) => Gateway::Waiting(connection),
                     Gateway::Absent => Gateway::Absent,
                 };
@@ -306,14 +322,50 @@ impl<'a> Life<'a> {
         ports.gateway = match std::mem::replace(&mut ports.gateway, Gateway::Absent) {
             Gateway::Waiting(mut connection) => {
                 connection.start(saved)?;
-                self.deadline = (!ports.control.is_connected())
-                    .then(|| after(START))
-                    .flatten();
-                Gateway::Live(connection)
+                // The work that the start of a session causes belongs to no turn.
+                connection.probe(self.position.get());
+                self.deadline = after(START);
+                Gateway::Starting(connection)
             }
-            other @ (Gateway::Absent | Gateway::Greeted(_) | Gateway::Live(_)) => other,
+            other @ (Gateway::Absent
+            | Gateway::Greeted(_)
+            | Gateway::Starting(_)
+            | Gateway::Live(_)) => other,
         };
         Ok(())
+    }
+
+    /// Has the program identify again, because Discord opened a new session.
+    async fn restart_session(&mut self, ports: &mut Ports) -> Result<(), Death> {
+        ports.gateway = match std::mem::replace(&mut ports.gateway, Gateway::Absent) {
+            Gateway::Starting(mut connection) | Gateway::Live(mut connection) => {
+                connection.reset()?;
+                connection.flush().await.map_err(gone)?;
+                Gateway::Greeted(connection)
+            }
+            other @ (Gateway::Absent | Gateway::Greeted(_) | Gateway::Waiting(_)) => other,
+        };
+        self.deadline = after(START);
+        Ok(())
+    }
+
+    /// The program has dispatched all frames that started its session.
+    fn started(&mut self, ports: &mut Ports) {
+        ports.gateway = match std::mem::replace(&mut ports.gateway, Gateway::Absent) {
+            Gateway::Starting(connection) => Gateway::Live(connection),
+            other @ (Gateway::Absent
+            | Gateway::Greeted(_)
+            | Gateway::Waiting(_)
+            | Gateway::Live(_)) => other,
+        };
+        self.ready(ports);
+    }
+
+    /// The program owes nothing once it is live and its hook is connected.
+    const fn ready(&mut self, ports: &Ports) {
+        if ports.control.is_connected() && matches!(ports.gateway, Gateway::Live(_)) {
+            self.deadline = None;
+        }
     }
 
     async fn notice(
@@ -327,18 +379,13 @@ impl<'a> Life<'a> {
             Notice::Save(bootstrap) => {
                 store.save_session_bootstrap(self.snapshot.generation(), &bootstrap)?;
                 let change = source.saved_as(bootstrap);
-                if let (SessionChange::New, Gateway::Live(connection)) =
-                    (change, &mut ports.gateway)
-                {
-                    connection.reset()?;
-                    connection.flush().await.map_err(gone)?;
-                    self.deadline = after(START);
-                    return Ok(());
+                if matches!(change, SessionChange::New) && ports.gateway.session().is_some() {
+                    return self.restart_session(ports).await;
                 }
                 self.start_session(ports, source)
             }
             Notice::Show(frame) => {
-                if let Gateway::Live(connection) = &mut ports.gateway {
+                if let Some(connection) = ports.gateway.session() {
                     connection.push(frame);
                 }
                 Ok(())
@@ -368,7 +415,7 @@ impl<'a> Life<'a> {
         let turn = opened.turn();
         let effects = self
             .worker
-            .effects(generation, &opened)
+            .effects(generation, &opened, event.text())
             .ok_or(Death::Final(Stopped::Quarantined(turn)))?;
         ports.effects.begin(effects);
         ports.control.begin(turn).await?;
@@ -395,9 +442,7 @@ impl<'a> Life<'a> {
         source: &mut Source,
     ) -> Result<(), Death> {
         let Some(running) = &mut self.running else {
-            if ports.control.is_connected() && matches!(ports.gateway, Gateway::Live(_)) {
-                self.deadline = None;
-            }
+            self.ready(ports);
             return Ok(());
         };
         match report {

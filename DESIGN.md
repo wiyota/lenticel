@@ -172,7 +172,7 @@ Silence (e.g., "no Redis command for 50 ms") is unsound: a slow LLM call looks i
   1. **Durable Session Bootstrap Synthesis:** The Connection port saves compact bootstrap frames (`READY`, essential `GUILD_CREATE` metadata, or an `oleaph-objects` blob key) in `SessionBootstrap` inside the Plot. Even after full host loss, the new host replays bootstrap frames to warm the new container *before* redelivering `input_pos + 1`.
   2. **Data Port Reads Are Live, Not Journaled:** Extra Redis cache-fill reads on a cold rerun hit `PlotStore::read_in_turn` and never affect the effect journal.
   3. **Idempotent Metadata `GET` Bypass (Optional Policy):** Declared read-only upstream endpoints may run as read-through cache lookups outside mutating `EffectSlot`s.
-  4. **Canonical Fingerprinting & Deterministic Seeding:** `EffectKey` normalizes volatile headers, and Tier 1a preload optionally seeds `Date.now()` / non-crypto UUIDs from `(worker_id, turn_id)` so generated idempotency nonces match across reruns.
+  4. **Canonical Fingerprinting & Nonces:** `EffectKey` leaves out headers, multipart boundaries and the declared nonce field (`NonceField`), which client libraries fill with random values. The Effect port sets that field itself, derived from the event, the request and its occurrence. A request sent again after an ambiguous crash therefore carries the same nonce, and a service that checks it (Discord: `enforce_nonce`, for a few minutes) carries it out once. The program's own randomness is left alone.
 
 ### Q5. What happens when memory is ahead of the database?
 

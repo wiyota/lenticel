@@ -13,9 +13,10 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use lenticel_core::{EffectKey, FailureKind, RecordedOutcome, RecordedResponse};
-use sha2::{Digest as _, Sha256};
+use lenticel_core::{EffectKey, EffectSlot, FailureKind, RecordedOutcome, RecordedResponse};
 use tokio::time::timeout;
+
+use crate::body::{self, NonceField};
 
 /// Largest response kept in the journal.
 const LARGEST_RESPONSE: usize = 8 * 1024 * 1024;
@@ -60,6 +61,7 @@ pub struct Destination {
     base: String,
     headers: HeaderMap,
     answers: BTreeMap<String, RecordedResponse>,
+    nonce: Option<NonceField>,
 }
 
 impl Destination {
@@ -78,6 +80,7 @@ impl Destination {
             base: base.to_owned(),
             headers: HeaderMap::new(),
             answers: BTreeMap::new(),
+            nonce: None,
         })
     }
 
@@ -101,6 +104,45 @@ impl Destination {
     pub fn with_answer(mut self, path: impl Into<String>, response: RecordedResponse) -> Self {
         let _previous = self.answers.insert(path.into(), response);
         self
+    }
+
+    /// Has the service recognize a request that is sent again.
+    ///
+    /// Works for turns that know their event, see [`crate::TurnEffects::for_event`].
+    #[must_use]
+    pub fn with_nonce(mut self, nonce: NonceField) -> Self {
+        self.nonce = Some(nonce);
+        self
+    }
+
+    /// The nonce field that `outbound` has or may have.
+    fn nonce_of(&self, outbound: &Outbound) -> Option<&NonceField> {
+        self.nonce.as_ref().filter(|nonce| {
+            outbound.method == Method::POST && nonce.is_for(&outbound.path_and_query)
+        })
+    }
+
+    /// What identifies `outbound` in the journal. Headers are left out: they
+    /// carry credentials and values that change between attempts.
+    pub(crate) fn key(&self, outbound: &Outbound) -> EffectKey {
+        EffectKey::new(
+            outbound.method.as_str(),
+            &outbound.path_and_query,
+            body::digest(&outbound.headers, &outbound.body, self.nonce_of(outbound)),
+        )
+    }
+
+    /// `outbound` as it goes out for `slot` of the event `seed`.
+    pub(crate) fn stamped(
+        &self,
+        mut outbound: Outbound,
+        seed: &[u8; 32],
+        slot: &EffectSlot,
+    ) -> Outbound {
+        if let Some(nonce) = self.nonce_of(&outbound) {
+            outbound.body = body::with_nonce(&outbound.headers, &outbound.body, nonce, seed, slot);
+        }
+        outbound
     }
 
     pub(crate) fn answer(&self, outbound: &Outbound) -> Option<&RecordedResponse> {
@@ -140,16 +182,6 @@ impl Outbound {
             headers,
             body,
         }
-    }
-
-    /// What identifies the request in the journal. Headers are left out: they
-    /// carry credentials and values that change between attempts.
-    pub(crate) fn key(&self) -> EffectKey {
-        EffectKey::new(
-            self.method.as_str(),
-            &self.path_and_query,
-            Sha256::digest(&self.body).into(),
-        )
     }
 }
 

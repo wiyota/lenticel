@@ -9,7 +9,7 @@ use lenticel_core::{
     AmbiguousPolicy, InputPos, MemoryPlot, OpenedTurn, PlotStore as _, RecordedResponse,
     TurnTrigger,
 };
-use lenticel_http::{Destination, EffectPort, TurnEffects};
+use lenticel_http::{Destination, EffectPort, NonceField, TurnEffects};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -99,7 +99,8 @@ impl Bench {
             .expect("URL")
             .with_header("authorization", "Bot real")
             .expect("header")
-            .with_answer("/gateway", gateway);
+            .with_answer("/gateway", gateway)
+            .with_nonce(NonceField::new("/messages", "nonce").switched_on_by("enforce"));
         Self {
             plot,
             port: EffectPort::new(generation, listener, destination).expect("port"),
@@ -110,8 +111,8 @@ impl Bench {
 
     fn begin(&mut self) {
         let policy = AmbiguousPolicy::Halt;
-        self.port
-            .begin(TurnEffects::new(self.generation(), &self.opened, policy));
+        let effects = TurnEffects::new(self.generation(), &self.opened, policy);
+        self.port.begin(effects.for_event(b"event 1"));
     }
 
     fn generation(&self) -> lenticel_core::Generation {
@@ -121,11 +122,19 @@ impl Bench {
 
     /// Sends a request as the container and runs the port until the answer is there.
     async fn request(&mut self, method: &str, path: &str, body: &str) -> String {
+        self.typed_request(method, path, "text/plain", body).await
+    }
+
+    async fn post(&mut self, (kind, body): &(String, String)) -> String {
+        self.typed_request("POST", "/messages", kind, body).await
+    }
+
+    async fn typed_request(&mut self, method: &str, path: &str, kind: &str, body: &str) -> String {
         let address = self.address.clone();
         let length = body.len();
         let request = format!(
             "{method} {path} HTTP/1.1\r\nhost: discord\r\nauthorization: Bot placeholder\r\n\
-             x-kept: yes\r\ncontent-length: {length}\r\n\r\n{body}"
+             x-kept: yes\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\n\r\n{body}"
         );
         let container = async {
             let mut stream = TcpStream::connect(address).await.expect("connect");
@@ -206,6 +215,77 @@ async fn a_failed_exchange_is_replayed_too() {
         0,
         "the container takes the same path"
     );
+}
+
+/// A message as a client library sends it, with a value that is new each time.
+fn message(random: &str) -> (String, String) {
+    let object = format!(r#"{{"nonce":"{random}","content":"hi"}}"#);
+    ("application/json".to_owned(), object)
+}
+
+/// The same with a file.
+fn message_with_file(random: &str) -> (String, String) {
+    let (_, object) = message(random);
+    let body = format!(
+        "--{random}\r\ncontent-disposition: form-data; name=\"payload_json\"\r\n\r\n{object}\r\n\
+         --{random}\r\ncontent-disposition: form-data; name=\"files[0]\"\r\n\r\nfile\r\n--{random}--\r\n"
+    );
+    (format!("multipart/form-data; boundary={random}"), body)
+}
+
+/// The nonce that the service got.
+fn nonce(request: &str) -> &str {
+    assert!(request.contains(r#""enforce":true"#), "{request}");
+    let (_, rest) = request.split_once(r#""nonce":""#).expect("nonce");
+    rest.split_once('"').expect("end").0
+}
+
+#[tokio::test]
+async fn random_values_of_the_client_library_do_not_make_a_new_request() {
+    for write in [message, message_with_file] {
+        let service = Service::start().await;
+        let mut first = Bench::start(MemoryPlot::new(), &service.url).await;
+        first.begin();
+        let _answer = first.post(&write("aaaaaa")).await;
+
+        let mut second = Bench::start(first.plot, &service.url).await;
+        second.begin();
+        let again = second.post(&write("bbbbbb")).await;
+        assert!(again.ends_with("answer 1"), "from the journal: {again}");
+        let twice = second.post(&write("cccccc")).await;
+        assert!(twice.ends_with("answer 2"), "said twice: {twice}");
+
+        let received = service.received();
+        let [one, two] = received.as_slice() else {
+            panic!("two requests: {received:?}");
+        };
+        assert_eq!(nonce(one).len(), 24, "{one}");
+        assert_ne!(nonce(one), nonce(two), "two messages");
+        assert!(one.contains(r#""content":"hi""#), "{one}");
+        let end = write("aaaaaa")
+            .1
+            .rsplit_once('}')
+            .expect("object")
+            .1
+            .to_owned();
+        assert!(one.ends_with(&end), "the rest is as it was: {one}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_sent_again_has_the_same_nonce() {
+    let service = Service::start().await;
+    for _ in 0..2 {
+        // Two Plots that know nothing of each other, but the same event.
+        let mut bench = Bench::start(MemoryPlot::new(), &service.url).await;
+        bench.begin();
+        let _answer = bench.post(&message("aaaaaa")).await;
+    }
+    let received = service.received();
+    let [one, two] = received.as_slice() else {
+        panic!("two requests: {received:?}");
+    };
+    assert_eq!(nonce(one), nonce(two), "the service sees one message");
 }
 
 #[test]

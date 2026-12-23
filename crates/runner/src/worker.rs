@@ -7,7 +7,7 @@ use lenticel_core::{
     AmbiguousPolicy, EffectSlot, Generation, OpenedTurn, PlotError, PlotStore, RecordedResponse,
     TurnId,
 };
-use lenticel_http::{Destination, DestinationError, TurnEffects};
+use lenticel_http::{Destination, DestinationError, NonceField, TurnEffects};
 use lenticel_ws::discord::{LinkError, Stopped as SessionStopped};
 use tokio::time::sleep;
 
@@ -57,6 +57,11 @@ impl DiscordWorker {
     }
 
     /// What to do about a request that may or may not have been sent.
+    ///
+    /// Messages to a channel carry a nonce by which Discord recognizes a second
+    /// one for a few minutes, so sending those again is safe if the runner is
+    /// back by then. Other requests, such as reactions or edits, have none.
+    /// The nonce replaces the program's own.
     #[must_use]
     pub const fn on_ambiguity(mut self, policy: AmbiguousPolicy) -> Self {
         self.policy = policy;
@@ -95,7 +100,8 @@ impl DiscordWorker {
         let answer = RecordedResponse::new(200, vec![json], body.to_string().into_bytes());
         Ok(Destination::new(&self.api_url)?
             .with_header("authorization", &format!("Bot {}", self.token))?
-            .with_answer("/api/v10/gateway/bot", answer))
+            .with_answer("/api/v10/gateway/bot", answer)
+            .with_nonce(NonceField::new("/messages", "nonce").switched_on_by("enforce_nonce")))
     }
 
     /// Starts tracking the requests of a turn, unless its event failed too often.
@@ -103,9 +109,10 @@ impl DiscordWorker {
         &self,
         generation: Generation,
         opened: &OpenedTurn,
+        event: &str,
     ) -> Option<TurnEffects> {
         (opened.attempts() <= self.max_attempts)
-            .then(|| TurnEffects::new(generation, opened, self.policy))
+            .then(|| TurnEffects::new(generation, opened, self.policy).for_event(event.as_bytes()))
     }
 
     pub(crate) const fn longest_silence(&self) -> Duration {
