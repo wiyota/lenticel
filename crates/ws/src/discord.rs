@@ -14,7 +14,7 @@ mod pace;
 mod session;
 mod upstream;
 
-pub use guest::{GuestAction, GuestLink};
+pub use guest::{GuestConnection, GuestEvent, GuestListener};
 pub use upstream::{Notice, Stopped, Upstream};
 
 use std::fmt;
