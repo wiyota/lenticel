@@ -31,6 +31,8 @@ pub enum GuestEvent {
     Identified(String),
     /// Pass this frame to Discord.
     Forward(String),
+    /// It has dispatched every frame sent before the probe with this number.
+    Reached(u64),
 }
 
 /// Where the container connects instead of Discord.
@@ -76,7 +78,7 @@ impl GuestListener {
         Ok(GuestConnection {
             socket,
             url: self.url.clone(),
-            outbox: VecDeque::from([hello]),
+            outbox: VecDeque::from([Message::text(hello)]),
         })
     }
 }
@@ -88,7 +90,7 @@ impl GuestListener {
 pub struct GuestConnection {
     socket: WebSocketStream<TcpStream>,
     url: String,
-    outbox: VecDeque<String>,
+    outbox: VecDeque<Message>,
 }
 
 impl GuestConnection {
@@ -101,6 +103,10 @@ impl GuestConnection {
             self.flush().await.ok()?;
             let text = match self.socket.next().await? {
                 Ok(Message::Text(text)) => text,
+                Ok(Message::Pong(payload)) => match payload.as_ref().try_into() {
+                    Ok(probe) => return Some(GuestEvent::Reached(u64::from_be_bytes(probe))),
+                    Err(_) => continue,
+                },
                 Ok(Message::Close(_)) | Err(_) => return None,
                 Ok(_) => continue,
             };
@@ -136,15 +142,23 @@ impl GuestConnection {
             .pointer_mut("/d/resume_gateway_url")
             .ok_or_else(|| LinkError::Malformed("READY without resume_gateway_url".to_owned()))?;
         *address = Value::String(self.url.clone());
-        self.outbox.push_back(write(&ready)?);
-        self.outbox.extend(frames.map(str::to_owned));
+        self.outbox.push_back(Message::text(write(&ready)?));
+        self.outbox.extend(frames.map(Message::text));
         Ok(())
     }
 
     /// Queues one frame. It is on its way once [`GuestConnection::flush`] or
     /// [`GuestConnection::next`] has run.
     pub fn push(&mut self, frame: impl Into<String>) {
-        self.outbox.push_back(frame.into());
+        self.outbox.push_back(Message::text(frame.into()));
+    }
+
+    /// Queues a ping numbered `probe`, which comes back as [`GuestEvent::Reached`].
+    ///
+    /// WebSocket clients answer pings themselves, in order with the frames.
+    pub fn probe(&mut self, probe: u64) {
+        let payload = probe.to_be_bytes().to_vec();
+        self.outbox.push_back(Message::Ping(payload.into()));
     }
 
     /// Tells the container that its session is gone, so that it identifies again.
@@ -155,7 +169,8 @@ impl GuestConnection {
     ///
     /// Returns [`LinkError::Malformed`] if the frame cannot be encoded.
     pub fn reset(&mut self) -> Result<(), LinkError> {
-        self.outbox.push_back(ToGuest::SessionLost.write()?);
+        self.outbox
+            .push_back(Message::text(ToGuest::SessionLost.write()?));
         Ok(())
     }
 
@@ -166,7 +181,7 @@ impl GuestConnection {
     /// Returns the error of the connection, which is then of no more use.
     pub async fn flush(&mut self) -> Result<(), tungstenite::Error> {
         while let Some(frame) = self.outbox.front() {
-            self.socket.feed(Message::text(frame.clone())).await?;
+            self.socket.feed(frame.clone()).await?;
             let _sent = self.outbox.pop_front();
         }
         self.socket.flush().await
@@ -174,7 +189,10 @@ impl GuestConnection {
 
     fn answer(&mut self, text: &str) -> Result<Option<GuestEvent>, LinkError> {
         match GuestFrame::read(text)? {
-            GuestFrame::Heartbeat => self.outbox.push_back(ToGuest::HeartbeatAck.write()?),
+            GuestFrame::Heartbeat => {
+                let ack = ToGuest::HeartbeatAck.write()?;
+                self.outbox.push_back(Message::text(ack));
+            }
             GuestFrame::Identify(data) => return Ok(Some(GuestEvent::Identified(data.to_owned()))),
             // Its memory may be ahead of the Plot, so it starts over from the bootstrap.
             GuestFrame::Resume => self.reset()?,
