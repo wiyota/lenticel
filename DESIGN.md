@@ -207,6 +207,10 @@ If `commit_turn`, `execute_fenced`, `verify_generation`, `save_session_bootstrap
 
 **Amendment (2026-12-23): a Redis beside the Plot gets a record of replies, not a `Draft`.** A program with its Plot in PostgreSQL often keeps cooldowns or a cache in Redis as well, and no transaction spans both. `lenticel-redis` therefore carries each command of a turn out at once, in a script that also stores its reply. When the turn runs again, the same command gets the stored reply: it is not carried out twice, and the program takes the same path as before. This works for every command that a script may call, without knowing what it does. Others can see the writes of a turn before it ends, as they could without Lenticel. The points below stay the plan for a Plot that itself lives in OleaphDB.
 
+**Amendment (2026-12-23): on OleaphDB the program's Redis data lies in the Plot, and a turn's writes wait in a draft.** `OleaphPlot::with_redis` runs each command in the runner, over what the shard holds and what the open turn wrote. The script that ends the turn stores its writes with the position, so nobody sees a write of a turn that may run again. Halfmoon ([SOSP 2023](https://doi.org/10.1145/3600006.3613154)) proves that a protocol must log either all reads or all writes *with visible effects*; here there are no such writes, and neither is logged. Between turns each command is one fenced script. This assumes that the program owns its data: others may read it, but not write it.
+
+One input still differed when a turn ran again: the time. A cooldown that the first run found may have expired since, and the program then takes another path than the one its recorded requests came from. So the Plot keeps when a turn first ran, and a later run's commands go by a clock set back by the difference, as systems that replay whole processes also virtualize time ([OneBarrier, 2026](https://arxiv.org/abs/2608.14601)). A value that expires within the hour is kept with the next request's intent once the turn has read it, because the shard forgets it. What `SCAN` and `KEYS` list is not kept.
+
 - **RESP key wrapping:** Lenticel's local RESP Data port listens on a container-private Unix/loopback socket dedicated to `(worker_id, generation)` and rewrites every guest key `K` into the Worker's single Plot slot (`{<wid>}:kv:<K>`), eliminating both missing `AUTH` identity and multi-key `CROSSSLOT` failures.
 - **Rich Redis commands (`INCR`, `HSET`, `ZADD`, `LPUSH`, `EXPIRE`, `SET NX`):**
   - **At Level 0 (and when idle between Level-1 turns) via `PlotStore::execute_fenced`:** `lenticel-resp` never bypasses `PlotStore` and never lowers rich commands into client-side read-then-put. It passes `FencedCommand::AddI64`, `FencedCommand::Write` (with `KeyExpiry`), or `FencedCommand::Native { protocol: "resp", args }` through `PlotStore::execute_fenced`, which wraps the native command in a fenced shard execution (`MULTI` → `INCRBY {<wid>}:__lenticel:gen 0 MIN <g> MAX <g>` → `<native command on {<wid>}:kv:K>` → `EXEC`). Every command OleaphDB's RESP engine supports works atomically.
@@ -379,6 +383,14 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
   - With the lease of §4.3 (6 s) and `keep` on all three nodes, nobody started runners by hand. The active runner and the node that led the shard were killed together 8 times during 60 messages: every message was handled once, and the bot was ready elsewhere 5.3 to 6.3 s after the kill. An idle runner that was stopped with `SIGSTOP` until another had taken over killed its program within 25 ms of going on, 5 times of 5.
   - Still to do: a pause between the two steps of a claim, and nodes on separate machines.
 - **Experiment 5:** Benchmark direct `oleaph redis` vs. Lenticel Level 0 (fenced `MULTI`) vs. Lenticel Level 1 (1-RTT `commit_turn` collapsing $M$ writes) on 3 CFT nodes.
+- **The program's data on OleaphDB (2026-12-23, same setup; the runner and the shard's leader killed four times in each run):** a small bot counts each message in a string, a hash, a list and a sorted set.
+
+  | Data kept in | Messages answered once | Count of messages |
+  | --- | --- | --- |
+  | OleaphDB, through `with_redis` | 40 of 40 | 40 in all four |
+  | A plain Redis beside the Plot | 8 of 40, then stuck | 11 for the 8 answered |
+
+  Unmodified `sir-lancebot`, whose candy game keeps all its data in Redis, ran on OleaphDB with four kills, and the candies it counted equalled those it had taken away. A kill while it handled a reaction lost that turn: `discord.py` reports reactions only to messages in its memory, so the rerun asked for nothing and the turn was skipped, its writes with it. The bot misses such reactions after any restart.
 
 ---
 
