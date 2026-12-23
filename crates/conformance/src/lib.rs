@@ -11,6 +11,8 @@
 //!     answers_like_memory(&mut MemoryPlot::new(), &calls);
 //! });
 //! ```
+//!
+//! A [`Lease`](lenticel_core::Lease) has [`keeps_a_lease`].
 
 #![expect(clippy::expect_used, reason = "a failure here is a failed test")]
 
@@ -23,6 +25,10 @@ use lenticel_core::{
     TurnTrigger, UpstreamCursor, WriteOp,
 };
 use proptest::prelude::*;
+
+mod lease;
+
+pub use lease::keeps_a_lease;
 
 /// A store call in small numbers, so that random sequences often agree with the Plot's state.
 ///

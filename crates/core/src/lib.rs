@@ -13,6 +13,7 @@ mod draft;
 mod effect;
 mod fence;
 mod inbox;
+mod lease;
 mod memory;
 mod moment;
 mod plot;
@@ -30,6 +31,7 @@ pub use fence::{
     TurnOverflow, UpstreamCursor,
 };
 pub use inbox::{Arrival, ReceivedEvent, Reception};
+pub use lease::{Held, Holder, Lease, LeaseError, MemoryLease};
 pub use memory::MemoryPlot;
 pub use moment::without_now;
 pub use plot::{

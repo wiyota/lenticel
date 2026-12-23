@@ -1,0 +1,150 @@
+//! Runs a worker on one of several machines at a time.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
+use lenticel_core::{Held, Holder, Lease, PlotStore};
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::time::{Instant, sleep, sleep_until};
+
+use crate::worker::{DiscordWorker, Stopped, run};
+
+/// How often the lease is asked for within its term, so that one lost answer does not cost it.
+const ASKED_PER_TERM: u32 = 3;
+
+/// Runs `worker` as [`run`] does whenever this runner holds `lease`, until something needs an
+/// operator.
+///
+/// Call it on every machine that may run the worker. One of them starts the program;
+/// the others wait. When that one dies, another starts the program at most a
+/// term and a third later. A runner that finds that it lost the lease, or that could not renew it
+/// for a `term`, kills its program and waits as the others do.
+///
+/// Calls to `store` block the task, and those to `lease` a thread of their own. When this is
+/// cancelled, the program is killed and the lease freed soon after.
+pub async fn keep(
+    store: &mut impl PlotStore,
+    worker: &DiscordWorker,
+    lease: impl Lease + Send + 'static,
+    term: Duration,
+) -> Stopped {
+    let mut tenure = Tenure::start(lease, term);
+    let stopped = loop {
+        if !tenure.begun().await {
+            break Stopped::Unusable("the thread that renews the lease ended".to_owned());
+        }
+        tracing::info!("this runner holds the lease");
+        let stopped = tokio::select! {
+            stopped = run(store, worker) => stopped,
+            () = tenure.ended() => {
+                tracing::warn!("this runner lost the lease");
+                continue;
+            }
+        };
+        match stopped {
+            // The store may be back soon.
+            Stopped::Plot(error) => {
+                tracing::warn!(%error, "cannot claim the Plot");
+                sleep(pause(term)).await;
+            }
+            // Its writes were refused before it saw that the lease was gone.
+            Stopped::Superseded if !tenure.is_current() => {}
+            other @ (Stopped::Superseded
+            | Stopped::Refused(_)
+            | Stopped::Quarantined(_)
+            | Stopped::Ambiguous(_)
+            | Stopped::Unusable(_)) => break other,
+        }
+    };
+    tenure.finish().await;
+    stopped
+}
+
+fn pause(term: Duration) -> Duration {
+    term.checked_div(ASKED_PER_TERM).unwrap_or(term)
+}
+
+/// Asks for `lease` again and again until the sender of `stopped` is dropped, then frees it.
+fn renew(
+    lease: &mut impl Lease,
+    term: Duration,
+    told: &watch::Sender<Option<Instant>>,
+    stopped: &Receiver<()>,
+) {
+    let holder = Holder::random();
+    loop {
+        // The store counts the term from later on, so this ends first.
+        let end = Instant::now().checked_add(term);
+        match lease.hold(holder, term) {
+            Ok(Held::ByCaller) => drop(told.send_replace(end)),
+            Ok(Held::ByAnother | _) => drop(told.send_replace(None)),
+            Err(error) => tracing::warn!(%error, "cannot ask for the lease"),
+        }
+        if stopped.recv_timeout(pause(term)) != Err(RecvTimeoutError::Timeout) {
+            break;
+        }
+    }
+    if let Err(error) = lease.release(holder) {
+        tracing::warn!(%error, "the lease ends with its term");
+    }
+}
+
+/// A lease that a thread of its own asks for until this is dropped.
+#[derive(Debug)]
+struct Tenure {
+    /// When the lease ends unless it is renewed, if this runner has it.
+    until: watch::Receiver<Option<Instant>>,
+    /// Nothing is sent: the thread ends when this is dropped.
+    stop: Sender<()>,
+    renewal: JoinHandle<()>,
+}
+
+impl Tenure {
+    fn start(mut lease: impl Lease + Send + 'static, term: Duration) -> Self {
+        let (told, until) = watch::channel(None);
+        let (stop, stopped) = channel();
+        let renewal = spawn_blocking(move || renew(&mut lease, term, &told, &stopped));
+        Self {
+            until,
+            stop,
+            renewal,
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.until.borrow().is_some_and(|end| end > Instant::now())
+    }
+
+    /// Waits until this runner has the lease: whether it ever will.
+    async fn begun(&mut self) -> bool {
+        self.until
+            .wait_for(|until| until.is_some_and(|end| end > Instant::now()))
+            .await
+            .is_ok()
+    }
+
+    /// Waits until this runner no longer has the lease.
+    async fn ended(&mut self) {
+        loop {
+            let until = *self.until.borrow_and_update();
+            let Some(end) = until.filter(|end| *end > Instant::now()) else {
+                return;
+            };
+            tokio::select! {
+                () = sleep_until(end) => {}
+                changed = self.until.changed() => if changed.is_err() {
+                    return;
+                },
+            }
+        }
+    }
+
+    /// Frees the lease, and waits until that is done.
+    async fn finish(self) {
+        drop(self.stop);
+        if let Err(error) = self.renewal.await {
+            tracing::error!(%error, "the thread that renews the lease failed");
+        }
+    }
+}

@@ -5,14 +5,19 @@
 //! or its turn cannot commit, the runner kills it, claims a new generation,
 //! starts it again and delivers the same event.
 //!
+//! [`keep`] does so on one of several machines at a time, and on another when
+//! that one dies.
+//!
 //! The program runs as a child process here; putting it into a container is
 //! still to come. Discord is the only source of events so far.
 
 mod control;
 mod guest;
+mod keep;
 mod life;
 mod source;
 mod worker;
 
 pub use guest::Program;
+pub use keep::keep;
 pub use worker::{DiscordWorker, FailedEvent, Stopped, run};

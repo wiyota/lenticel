@@ -71,6 +71,14 @@ impl Guest {
 
     /// Kills the program and its children, and waits until it is gone.
     pub(crate) async fn kill(mut self) {
+        self.kill_group();
+        if let Err(error) = self.child.kill().await {
+            tracing::error!(%error, "cannot kill the program");
+        }
+    }
+
+    /// Kills the program and its children, unless it is known to have ended.
+    fn kill_group(&self) {
         let group = self
             .child
             .id()
@@ -79,8 +87,12 @@ impl Guest {
         if let Some(Err(error)) = group.map(|group| kill_process_group(group, Signal::KILL)) {
             tracing::warn!(%error, "cannot kill the program's children");
         }
-        if let Err(error) = self.child.kill().await {
-            tracing::error!(%error, "cannot kill the program");
-        }
+    }
+}
+
+impl Drop for Guest {
+    /// For a runner that is cancelled.
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }

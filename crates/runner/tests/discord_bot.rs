@@ -8,8 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use lenticel_core::{AmbiguousPolicy, InputPos, MemoryPlot, PlotStore as _};
-use lenticel_runner::{DiscordWorker, FailedEvent, Program, Stopped, run};
+use lenticel_core::{
+    AmbiguousPolicy, Held, Holder, InputPos, Lease, LeaseError, MemoryPlot, PlotStore as _,
+};
+use lenticel_runner::{DiscordWorker, FailedEvent, Program, Stopped, keep, run};
+use rustix::process::{Pid, test_kill_process};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -246,4 +249,78 @@ async fn an_event_that_failed_too_often_is_skipped() {
     run_until(&mut plot, &worker, &discord, 2).await;
     assert_eq!(discord.received(), ["a", "b"], "the bot goes on");
     assert_eq!(plot.committed_pos(), InputPos::new(3), "no event is left");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bot {
+    Running,
+    Gone,
+}
+
+/// What the bot that started last does.
+fn bot(marks: &TempDir) -> Bot {
+    std::fs::read_to_string(marks.path().join("pid"))
+        .ok()
+        .and_then(|pid| Pid::from_raw(pid.parse().ok()?))
+        .filter(|pid| test_kill_process(*pid).is_ok())
+        .map_or(Bot::Gone, |_| Bot::Running)
+}
+
+/// Waits until the bot does what is wanted.
+async fn becomes(marks: &TempDir, wanted: Bot) {
+    let reached = async {
+        while bot(marks) != wanted {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LIMIT, reached).await.expect("in time");
+}
+
+/// A lease that the test gives and takes.
+#[derive(Debug, Clone)]
+struct Given(Arc<Mutex<Option<Held>>>);
+
+impl Given {
+    fn set(&self, held: Option<Held>) {
+        *self.0.lock().expect("lock") = held;
+    }
+}
+
+impl Lease for Given {
+    fn hold(&mut self, _: Holder, _: Duration) -> Result<Held, LeaseError> {
+        let held = self.0.lock().map_or(None, |held| *held);
+        held.ok_or_else(|| LeaseError::new("away"))
+    }
+
+    fn release(&mut self, _: Holder) -> Result<(), LeaseError> {
+        self.set(Some(Held::ByAnother));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_bot_runs_only_while_its_runner_holds_the_lease() {
+    const TERM: Duration = Duration::from_millis(600);
+    let discord = Discord::start(&["say a"]).await;
+    let marks = tempfile::tempdir().expect("directory");
+    let worker = worker(&discord, &marks);
+    let lease = Given(Arc::new(Mutex::new(Some(Held::ByAnother))));
+    let mut plot = MemoryPlot::new();
+    let script = async {
+        sleep(TERM).await;
+        assert_eq!(bot(&marks), Bot::Gone, "another runs it");
+        for lost in [Some(Held::ByAnother), None] {
+            lease.set(Some(Held::ByCaller));
+            becomes(&marks, Bot::Running).await;
+            sleep(TERM * 2).await;
+            assert_eq!(bot(&marks), Bot::Running, "the lease is renewed");
+            lease.set(lost);
+            becomes(&marks, Bot::Gone).await;
+        }
+    };
+    tokio::select! {
+        stopped = keep(&mut plot, &worker, lease.clone(), TERM) => panic!("{stopped:?}"),
+        () = script => {}
+    }
+    assert_eq!(discord.received(), ["a"], "answered once");
 }
