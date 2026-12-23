@@ -21,11 +21,13 @@ It does two things:
 
 ## Control protocol
 
-Lines of text over TCP. `<turn>` is any word.
+Lines of text over TCP. `<turn>` is any word. `<seed>` is 32 secret bytes in hexadecimal that are the
+same each time the event is delivered. The Python preload draws the turn's random values from it;
+this one does not use it yet.
 
 | Runner | Program | Meaning |
 | --- | --- | --- |
-| `begin <turn>` | `begun <turn>` | Events that arrive from now on belong to this turn. |
+| `begin <turn> <seed>` | `begun <turn>` | Events that arrive from now on belong to this turn. |
 | `wait <turn>` | `idle <turn>` | Answered once the work of the turn is over. |
 
 The runner sends the event between the two, and `wait` only once the program has received it. It

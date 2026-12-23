@@ -1,9 +1,11 @@
 //! The runner's end of the control protocol in `hooks/node/README.md`.
 
-use std::io;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::{fmt, io};
 
 use lenticel_core::TurnId;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -28,6 +30,38 @@ impl Report {
             "idle" => Some(Self::Idle(turn)),
             _ => None,
         }
+    }
+}
+
+/// What the random values of a turn are drawn from.
+///
+/// It is the same each time an event is delivered, so that the program asks for
+/// the same things again. Programs also draw secrets, so it is one itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seed([u8; 32]);
+
+impl Seed {
+    /// The seed for `event` of the bot with `token`.
+    pub(crate) fn of(token: &str, event: &[u8]) -> Self {
+        let digest = Sha256::new()
+            .chain_update("lenticel seed")
+            .chain_update(Sha256::digest(token))
+            .chain_update(event)
+            .finalize();
+        Self(digest.into())
+    }
+
+    fn hex(self) -> String {
+        self.0.iter().fold(String::new(), |mut hex, byte| {
+            let _infallible = write!(hex, "{byte:02x}");
+            hex
+        })
+    }
+}
+
+impl fmt::Debug for Seed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Seed(..)")
     }
 }
 
@@ -78,21 +112,35 @@ impl Control {
         }
     }
 
-    pub(crate) async fn begin(&mut self, turn: TurnId) -> io::Result<()> {
-        self.say("begin", turn.get()).await
+    pub(crate) async fn begin(&mut self, turn: TurnId, seed: Seed) -> io::Result<()> {
+        self.say(&format!("begin {} {}", turn.get(), seed.hex()))
+            .await
     }
 
     pub(crate) async fn wait(&mut self, turn: u64) -> io::Result<()> {
-        self.say("wait", turn).await
+        self.say(&format!("wait {turn}")).await
     }
 
-    async fn say(&mut self, verb: &str, turn: u64) -> io::Result<()> {
+    async fn say(&mut self, line: &str) -> io::Result<()> {
         let (_, writer) = self
             .connection
             .as_mut()
             .ok_or(io::ErrorKind::NotConnected)?;
-        writer
-            .write_all(format!("{verb} {turn}\n").as_bytes())
-            .await
+        writer.write_all(format!("{line}\n").as_bytes()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Seed;
+
+    #[test]
+    fn a_seed_belongs_to_one_event_of_one_bot() {
+        let seed = Seed::of("token", b"event");
+        assert_eq!(seed, Seed::of("token", b"event"));
+        assert_ne!(seed, Seed::of("token", b"another"));
+        assert_ne!(seed, Seed::of("another", b"event"));
+        assert_eq!(seed.hex().len(), 64);
+        assert_eq!(format!("{seed:?}"), "Seed(..)");
     }
 }

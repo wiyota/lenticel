@@ -11,6 +11,7 @@ use lenticel_http::{Destination, DestinationError, NonceField, TurnEffects};
 use lenticel_ws::discord::{LinkError, Stopped as SessionStopped};
 use tokio::time::sleep;
 
+use crate::control::Seed;
 use crate::guest::{Guest, Program};
 use crate::life::{Death, Life};
 use crate::source::Source;
@@ -113,6 +114,11 @@ impl DiscordWorker {
     ) -> Option<TurnEffects> {
         (opened.attempts() <= self.max_attempts)
             .then(|| TurnEffects::new(generation, opened, self.policy).for_event(event.as_bytes()))
+    }
+
+    /// What the program draws random values from while it handles `event`.
+    pub(crate) fn seed(&self, event: &str) -> Seed {
+        Seed::of(&self.token, event.as_bytes())
     }
 
     pub(crate) const fn longest_silence(&self) -> Duration {

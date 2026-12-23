@@ -23,9 +23,9 @@ def attach(address: str, tracker: turns.Turns) -> None:
     def serve() -> None:
         try:
             for line in connection.makefile("r", encoding="utf-8"):
-                verb, _, turn = line.strip().partition(" ")
+                verb, turn, *seed = line.split()
                 if verb == "begin":
-                    tracker.begin(turn)
+                    tracker.begin(turn, *seed)
                     say(f"begun {turn}")
                 elif verb == "wait":
                     tracker.when_idle(turn, lambda turn=turn: say(f"idle {turn}"))
