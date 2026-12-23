@@ -12,6 +12,7 @@
 mod draft;
 mod effect;
 mod fence;
+mod inbox;
 mod memory;
 mod moment;
 mod plot;
@@ -28,6 +29,7 @@ pub use fence::{
     Generation, GenerationOverflow, InputPos, ResumePoint, SessionBootstrap, TurnId, TurnOrigin,
     TurnOverflow, UpstreamCursor,
 };
+pub use inbox::{Arrival, ReceivedEvent, Reception};
 pub use memory::MemoryPlot;
 pub use moment::without_now;
 pub use plot::{

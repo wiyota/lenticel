@@ -16,3 +16,6 @@ DISCORD_TOKEN_FILE=~/.config/lenticel/discord-token node trial.mjs
 
 `COUNT` sets how many messages are sent, `LIFE` how long a runner lives (`3000-9000`, in
 milliseconds), and `KEEP=1` keeps the channel. The log of the runner stays in a temporary directory.
+
+`node resume.mjs` asks Discord which events a session still replays after its connection broke, in seven
+cases, and prints what it answered. It takes about a minute and starts ten sessions.

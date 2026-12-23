@@ -1,11 +1,12 @@
 // Runs bot.mjs under Lenticel at a real Discord, kills the runner at random moments, and
 // counts the answers. See README.md.
 import { spawn } from 'node:child_process';
-import { createWriteStream, mkdtempSync, readFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { createWriteStream, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { TOKEN_FILE, call, makeChannel } from './api.mjs';
 
 const COUNT = Number(process.env.COUNT ?? 30);
 /** Milliseconds between two messages. Discord takes 30 a minute from the webhooks of a channel. */
@@ -14,39 +15,15 @@ const PACE = Number(process.env.PACE ?? 2100);
 const LIFE = (process.env.LIFE ?? '3000-9000').split('-').map(Number);
 /** How long to wait for the last answers. */
 const TAIL = Number(process.env.TAIL ?? 60_000);
-const API = `${process.env.DISCORD_API ?? 'https://discord.com'}/api/v10`;
-const TOKEN_FILE = process.env.DISCORD_TOKEN_FILE ?? join(homedir(), '.config/lenticel/discord-token');
 
 const here = dirname(fileURLToPath(import.meta.url));
 const target = process.env.CARGO_TARGET_DIR ?? join(here, '../../target');
-const token = readFileSync(TOKEN_FILE, 'utf8').trim();
 const out = mkdtempSync(join(tmpdir(), 'lenticel-trial-'));
 const log = createWriteStream(join(out, 'runner.log'));
 
 /** The session begins when the bot first connects; what is said before is not in it. */
 let seenReady;
 const ready = new Promise((resolve) => { seenReady = resolve; });
-
-async function call(method, path, body, headers = { authorization: `Bot ${token}` }) {
-  for (;;) {
-    const response = await fetch(`${API}${path}`, {
-      method,
-      headers: {
-        ...headers,
-        'content-type': 'application/json',
-        'user-agent': 'DiscordBot (lenticel-trial, 0.0.1)',
-      },
-      body: body && JSON.stringify(body),
-    });
-    if (response.status === 429) {
-      await sleep((await response.json()).retry_after * 1000);
-      continue;
-    }
-    // Paths of webhooks contain their secret.
-    if (!response.ok) throw new Error(`${method} ${path.split('/')[1]}: ${response.status} ${await response.text()}`);
-    return response.status === 204 ? undefined : response.json();
-  }
-}
 
 /** The runner's processes write to the log; the program dies when the runner does. */
 function start(command, args) {
@@ -89,9 +66,7 @@ async function results(channel) {
 const isDone = ({ number, answers, edited, files, reactions }) =>
   answers === 1 && edited === 1 && reactions === 1 && files === (number % 5 === 0 ? 1 : 0);
 
-const guilds = await call('GET', '/users/@me/guilds');
-if (guilds.length !== 1) throw new Error(`the bot has to be in one server, but is in ${guilds.length}`);
-const channel = await call('POST', `/guilds/${guilds[0].id}/channels`, { name: `lenticel-trial-${Date.now()}`, type: 0 });
+const channel = await makeChannel();
 const webhook = await call('POST', `/channels/${channel.id}/webhooks`, { name: 'trial' });
 
 const socket = join(out, 'plot.sock');

@@ -8,6 +8,7 @@ use crate::effect::{EffectKey, EffectOccurrence, EffectSlot, IntentOutcome, Reco
 use crate::fence::{
     Generation, InputPos, ResumePoint, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor,
 };
+use crate::inbox::{Arrival, ReceivedEvent};
 use crate::turn::{OpenTurn, OpenedTurn, TurnTrigger};
 
 /// Atomic Level-0 command executed on the Plot behind the [`Generation`] fence.
@@ -58,6 +59,7 @@ pub struct PlotSnapshot {
     open_turn: Option<OpenTurn>,
     session_bootstrap: Option<SessionBootstrap>,
     upstream_cursor: Option<UpstreamCursor>,
+    inbox: Vec<ReceivedEvent>,
 }
 
 impl PlotSnapshot {
@@ -74,6 +76,7 @@ impl PlotSnapshot {
             open_turn,
             session_bootstrap: None,
             upstream_cursor: None,
+            inbox: Vec::new(),
         }
     }
 
@@ -89,6 +92,13 @@ impl PlotSnapshot {
         self
     }
 
+    /// Attaches the received events whose turns have not ended, oldest first.
+    #[must_use]
+    pub fn with_inbox(mut self, inbox: Vec<ReceivedEvent>) -> Self {
+        self.inbox = inbox;
+        self
+    }
+
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -97,6 +107,7 @@ impl PlotSnapshot {
         Option<OpenTurn>,
         Option<SessionBootstrap>,
         Option<UpstreamCursor>,
+        Vec<ReceivedEvent>,
     ) {
         (
             self.generation,
@@ -104,7 +115,14 @@ impl PlotSnapshot {
             self.open_turn,
             self.session_bootstrap,
             self.upstream_cursor,
+            self.inbox,
         )
+    }
+
+    /// Received events whose turns have not ended, oldest first. Upstream will not send them again.
+    #[must_use]
+    pub fn inbox(&self) -> &[ReceivedEvent] {
+        &self.inbox
     }
 
     /// Newly granted fencing generation owned exclusively by this container lifecycle.
@@ -333,6 +351,11 @@ pub enum PlotError {
         /// Recorded effect slot that the rerun skipped.
         slot: EffectSlot,
     },
+    /// An upstream event was to be handled before one that arrived earlier.
+    NotNextEvent {
+        /// Event whose turn is next.
+        next: UpstreamCursor,
+    },
     /// Outcome was recorded for an [`EffectSlot`] that had no prior [`crate::EffectRecord::InFlight`] entry.
     MissingIntent {
         /// Effect slot missing its pre-send intent record.
@@ -404,6 +427,9 @@ impl fmt::Display for PlotError {
                     "cannot commit turn with unconsumed recorded effect {slot}"
                 )
             }
+            Self::NotNextEvent { next } => {
+                write!(f, "another event is next: {next:?}")
+            }
             Self::MissingIntent { slot } => {
                 write!(
                     f,
@@ -466,8 +492,8 @@ pub trait PlotStore {
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::PositionMismatch`],
-    /// [`PlotError::SessionEpochViolation`], [`PlotError::TurnStillOpen`],
-    /// [`PlotError::GenerationOverflow`], or [`PlotError::Backend`].
+    /// [`PlotError::SessionEpochViolation`], [`PlotError::NotNextEvent`],
+    /// [`PlotError::TurnStillOpen`], [`PlotError::GenerationOverflow`], or [`PlotError::Backend`].
     fn open_turn(
         &mut self,
         generation: Generation,
@@ -481,9 +507,9 @@ pub trait PlotStore {
     /// (only `bootstrap_frame_bundle` may grow as guild metadata arrives), so
     /// `save_session_bootstrap` can never advance the resume point past queued events.
     ///
-    /// A new `session_epoch` is refused while this generation has an upstream
-    /// turn open: that turn could no longer commit and its event would not
-    /// return. Finish the turn first, or kill the container and claim again.
+    /// A new `session_epoch` is refused while this generation has a turn open
+    /// for an upstream event that was not [received](PlotStore::receive): that turn
+    /// could no longer commit and its event would not return. Finish the turn first, or kill the container and claim again.
     ///
     /// # Errors
     ///
@@ -495,6 +521,24 @@ pub trait PlotStore {
         bootstrap: &SessionBootstrap,
     ) -> Result<(), PlotError>;
 
+    /// Keeps what upstream sent, and moves the resume cursor past it.
+    ///
+    /// For an upstream that forgets an event once it has sent it again, or once it is told
+    /// that the event arrived. Upstream MUST NOT be told so before this returns, and the
+    /// turns of kept events are opened in the order of their arrival. They no longer depend
+    /// on the session: it may end, and a new one may be saved, before their turns do.
+    ///
+    /// An upstream that keeps every event until it is acknowledged does not need this:
+    /// its events go straight to [`PlotStore::open_turn`].
+    ///
+    /// Receiving the latest arrival, or an event that still waits, again changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlotError::StaleGeneration`], [`PlotError::SessionEpochViolation`], or
+    /// [`PlotError::Backend`].
+    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError>;
+
     /// Fenced cursor checkpoint for **Level-0 Workers** (where no `commit_turn` runs).
     ///
     /// Called only after events up to `advance.next_pos()` have been delivered to
@@ -504,7 +548,8 @@ pub trait PlotStore {
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::PositionMismatch`],
-    /// [`PlotError::SessionEpochViolation`], [`PlotError::TurnStillOpen`], or [`PlotError::Backend`].
+    /// [`PlotError::SessionEpochViolation`], [`PlotError::NotNextEvent`],
+    /// [`PlotError::TurnStillOpen`], or [`PlotError::Backend`].
     fn advance_level0_cursor(
         &mut self,
         generation: Generation,

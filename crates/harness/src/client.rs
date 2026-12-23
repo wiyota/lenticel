@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use lenticel_core::{
-    CursorAdvance, EffectSlot, FencedCommand, FencedReply, Generation, InputPos, IntentOutcome,
-    OpenedTurn, PlotError, PlotSnapshot, PlotStore, RecordedOutcome, SessionBootstrap, TurnCommit,
-    TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
+    Arrival, CursorAdvance, EffectSlot, FencedCommand, FencedReply, Generation, InputPos,
+    IntentOutcome, OpenedTurn, PlotError, PlotSnapshot, PlotStore, RecordedOutcome,
+    SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use serde::de::DeserializeOwned;
 
@@ -101,6 +101,13 @@ impl PlotStore for RemotePlot {
         self.call(&Request::SaveSessionBootstrap {
             generation,
             bootstrap: bootstrap.clone(),
+        })
+    }
+
+    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError> {
+        self.call(&Request::Receive {
+            generation,
+            arrival: arrival.clone(),
         })
     }
 

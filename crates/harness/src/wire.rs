@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 
 use lenticel_core::{
-    CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, FencedCommand, Generation,
-    InputPos, PlotError, RecordedOutcome, SessionBootstrap, TurnId, TurnOrigin, TurnTrigger,
-    UpstreamCursor,
+    Arrival, CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, FencedCommand,
+    Generation, InputPos, PlotError, RecordedOutcome, SessionBootstrap, TurnId, TurnOrigin,
+    TurnTrigger, UpstreamCursor,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,10 @@ pub(crate) enum Request {
     SaveSessionBootstrap {
         generation: Generation,
         bootstrap: SessionBootstrap,
+    },
+    Receive {
+        generation: Generation,
+        arrival: Arrival,
     },
     AdvanceLevel0Cursor {
         generation: Generation,

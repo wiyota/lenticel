@@ -3,10 +3,14 @@
 //! Follows <https://docs.discord.com/developers/events/gateway>, without
 //! transport compression.
 //!
-//! A session survives connections. While the runner lives, [`Link`] resumes
-//! after the last event it *received*, because undelivered events are still
-//! queued in the runner. After a runner crash, [`Link::restore`] resumes after
-//! the last event that *committed*, so Discord sends the queued ones again.
+//! A session survives connections and runners. Discord sends what a broken connection
+//! missed again, but only once: it forgets every event that it sent after a `Resume`, and
+//! every event that a heartbeat said was received. It then ends a session that asks for
+//! one of them. So each event has to be kept before Discord hears of it: heartbeats name
+//! the last one that is ([`Link::kept`]), and a `Resume` waits until all are.
+//!
+//! A runner that dies between a `Resume` and keeping what it brings loses the session.
+//! Nothing can be done about that short moment.
 
 mod frame;
 mod guest;
@@ -87,8 +91,10 @@ pub enum Action {
     SaveSession(SessionChange),
     /// Pass this bootstrap frame to a container that already got the earlier ones. Not a turn.
     Show(String),
-    /// Queue this event; it becomes one turn.
+    /// Keep this event; it becomes one turn.
     Deliver(Event),
+    /// Keep that the session has moved to this sequence number, which is no event for the container.
+    Pass(Passed),
     /// Discord has sent everything that was missed.
     CaughtUp,
     /// Close the connection with `code` and connect again to [`Link::target`].
@@ -126,6 +132,18 @@ impl Event {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+}
+
+/// Position in a session of something that is not a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Passed(u64);
+
+impl Passed {
+    /// The position as stored in the Plot.
+    #[must_use]
+    pub fn cursor(self, session_epoch: u64) -> UpstreamCursor {
+        UpstreamCursor::new(session_epoch, session::encode_seq(self.0))
     }
 }
 
@@ -189,7 +207,7 @@ impl Link {
         }
     }
 
-    /// Takes over the session a dead runner saved, from its last committed event.
+    /// Takes over the session a dead runner saved, from the last event it kept.
     ///
     /// # Errors
     ///
@@ -227,6 +245,24 @@ impl Link {
         self.session.iter().flat_map(Session::frames)
     }
 
+    /// The session is kept up to `cursor`, so Discord may forget what came before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkError::Malformed`] if the cursor is not one of [`Event::cursor`].
+    pub fn kept(&mut self, cursor: &UpstreamCursor) -> Result<(), LinkError> {
+        self.session
+            .as_mut()
+            .map_or(Ok(()), |session| session.keep(cursor.cursor()))
+    }
+
+    /// Whether nothing would be lost if Discord forgot all it has sent. Only then may the
+    /// driver connect again.
+    #[must_use]
+    pub fn is_all_kept(&self) -> bool {
+        self.session.as_ref().is_none_or(Session::is_all_kept)
+    }
+
     /// Handles one text frame from Discord.
     ///
     /// # Errors
@@ -246,6 +282,7 @@ impl Link {
                 Ok(vec![Action::Reconnect { code: KEEP_SESSION }])
             }
             Frame::SessionLost => {
+                tracing::warn!("Discord ended the session: events since the last one are lost");
                 self.session = None;
                 Ok(vec![Action::Reconnect { code: KEEP_SESSION }])
             }
@@ -273,7 +310,13 @@ impl Link {
         match code {
             Some(code @ (4004 | 4010..=4014)) => return AfterClose::GiveUp { code },
             // Invalid sequence number, session timed out: only a new session helps.
-            Some(4007 | 4009) => self.session = None,
+            Some(code @ (4007 | 4009)) => {
+                tracing::warn!(
+                    code,
+                    "Discord ended the session: events since the last one are lost"
+                );
+                self.session = None;
+            }
             Some(_) | None => {}
         }
         AfterClose::Reconnect
@@ -303,7 +346,8 @@ impl Link {
         let session = self.session.as_mut().ok_or(LinkError::NoSession)?;
         let is_new = session.advance(dispatch.seq());
         if dispatch.name() == "RESUMED" {
-            return Ok(vec![Action::CaughtUp]);
+            let passed = is_new.then_some(Action::Pass(Passed(dispatch.seq())));
+            return Ok(passed.into_iter().chain([Action::CaughtUp]).collect());
         }
         if !is_new {
             return Ok(Vec::new());
@@ -312,8 +356,9 @@ impl Link {
             session::Absorbed::New => vec![
                 Action::SaveSession(SessionChange::Grew),
                 Action::Show(text.to_owned()),
+                Action::Pass(Passed(dispatch.seq())),
             ],
-            session::Absorbed::Known => Vec::new(),
+            session::Absorbed::Known => vec![Action::Pass(Passed(dispatch.seq()))],
             session::Absorbed::No => vec![Action::Deliver(Event {
                 seq: dispatch.seq(),
                 text: text.to_owned(),
@@ -322,7 +367,7 @@ impl Link {
     }
 
     fn beat(&self) -> Result<Action, LinkError> {
-        let seq = self.session.as_ref().map(Session::last_seq);
+        let seq = self.session.as_ref().and_then(Session::last_kept);
         Ok(Action::Send(Outgoing::Heartbeat(seq).write()?))
     }
 }

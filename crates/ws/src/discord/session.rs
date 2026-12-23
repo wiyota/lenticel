@@ -51,6 +51,8 @@ pub(super) struct Session {
     address: Address,
     opened_at: u64,
     last_seq: u64,
+    /// Last sequence number that outlives the runner, once `READY` does.
+    last_kept: Option<u64>,
     /// `READY` and the guilds, by sequence number.
     frames: BTreeMap<u64, String>,
     /// Guilds that `READY` announced and that have not arrived.
@@ -84,6 +86,7 @@ impl Session {
             address,
             opened_at: ready.seq(),
             last_seq: ready.seq(),
+            last_kept: None,
             frames: BTreeMap::from([(ready.seq(), text.to_owned())]),
             awaited: guilds.into_iter().map(|guild| guild.id).collect(),
         })
@@ -107,6 +110,7 @@ impl Session {
             }
         }
         session.last_seq = decode_seq(saved.cursor())?;
+        session.last_kept = Some(session.last_seq);
         Ok(session)
     }
 
@@ -130,6 +134,19 @@ impl Session {
 
     pub(super) const fn last_seq(&self) -> u64 {
         self.last_seq
+    }
+
+    pub(super) const fn last_kept(&self) -> Option<u64> {
+        self.last_kept
+    }
+
+    pub(super) fn is_all_kept(&self) -> bool {
+        self.last_kept == Some(self.last_seq)
+    }
+
+    pub(super) fn keep(&mut self, cursor: &[u8]) -> Result<(), LinkError> {
+        self.last_kept = self.last_kept.max(Some(decode_seq(cursor)?));
+        Ok(())
     }
 
     pub(super) fn frames(&self) -> impl Iterator<Item = &str> {

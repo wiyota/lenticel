@@ -3,25 +3,33 @@
 
 #![cfg(test)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use lenticel_core::{
-    CursorAdvance, Draft, Generation, InputPos, MemoryPlot, PlotStore as _, SessionBootstrap,
-    TurnCommit, TurnOrigin, TurnTrigger,
+    Arrival, CursorAdvance, Draft, Generation, InputPos, MemoryPlot, PlotStore as _, ReceivedEvent,
+    SessionBootstrap, TurnCommit, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
-use lenticel_ws::discord::{Action, AfterClose, Event, Identity, Link, SessionChange, Target};
+use lenticel_ws::discord::{Action, AfterClose, Identity, Link, SessionChange, Target};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
 const GUILDS: [&str; 2] = ["g1", "g2"];
 
-/// Sessions as Discord keeps them: every frame it ever numbered.
+/// Sessions as Discord keeps them, which it forgets piece by piece.
 #[derive(Debug, Default)]
 struct Gateway {
     session: u64,
+    /// Every frame it ever numbered.
     log: Vec<String>,
+    /// How many of them it no longer has: those before a heartbeat's, or sent after a `Resume`.
+    forgotten: usize,
     /// Number of `GUILDS` already sent in this session.
     guilds: usize,
+    /// Sessions whose `Resume` it refused.
+    lost_sessions: BTreeSet<Option<String>>,
+    /// Times that was no fault of the runner: the session expired, or broke before the runner
+    /// could read what Discord forgot by sending it.
+    excused: usize,
     outbox: VecDeque<String>,
     stream: Stream,
 }
@@ -36,6 +44,14 @@ enum Stream {
 
 impl Gateway {
     fn hello(&mut self) {
+        let forgotten = self.log.iter().take(self.forgotten);
+        if self
+            .outbox
+            .iter()
+            .any(|frame| forgotten.clone().any(|gone| gone == frame))
+        {
+            self.excused = self.excused.saturating_add(1);
+        }
         self.outbox.clear();
         self.stream = Stream::Greeting;
         let hello = json!({"op": 10, "d": {"heartbeat_interval": 41_250}});
@@ -64,12 +80,19 @@ impl Gateway {
 
     fn receive(&mut self, frame: &str) {
         let frame: Value = serde_json::from_str(frame).expect("JSON from the link");
-        assert_eq!(frame.pointer("/d/token"), Some(&json!("real")), "the token");
+        if frame.pointer("/op") != Some(&json!(1)) {
+            assert_eq!(frame.pointer("/d/token"), Some(&json!("real")), "the token");
+        }
         match frame.pointer("/op").and_then(Value::as_u64) {
+            Some(1) => {
+                let seen = frame.pointer("/d").and_then(Value::as_u64).unwrap_or(0);
+                self.forgotten = usize::try_from(seen).expect("small").max(self.forgotten);
+            }
             Some(2) => {
                 self.stream = Stream::Live;
                 self.session = self.session.checked_add(1).expect("few sessions");
                 self.log.clear();
+                self.forgotten = 0;
                 self.guilds = 0;
                 let guilds: Vec<Value> = GUILDS.map(|id| json!({"id": id})).to_vec();
                 let id = self.session.to_string();
@@ -80,16 +103,18 @@ impl Gateway {
             }
             Some(6) => {
                 let id = frame.pointer("/d/session_id").and_then(Value::as_str);
-                if id != Some(self.session.to_string().as_str()) {
+                let seq = frame.pointer("/d/seq").and_then(Value::as_u64);
+                let seen = usize::try_from(seq.expect("seq")).expect("small");
+                if id != Some(self.session.to_string().as_str()) || seen < self.forgotten {
+                    let _again = self.lost_sessions.insert(id.map(str::to_owned));
                     self.outbox
                         .push_back(json!({"op": 9, "d": false}).to_string());
                     return;
                 }
-                let seq = frame.pointer("/d/seq").and_then(Value::as_u64);
-                let seen = usize::try_from(seq.expect("seq")).expect("small");
                 self.outbox.extend(self.log.iter().skip(seen).cloned());
                 self.stream = Stream::Live;
                 self.emit("RESUMED", &json!({}));
+                self.forgotten = self.log.len();
             }
             other => panic!("unexpected opcode {other:?}"),
         }
@@ -107,6 +132,7 @@ enum Step {
     Happens(Order),
     /// The link reads one frame.
     Read,
+    Heartbeat,
     /// The container starts the oldest queued event.
     Open,
     /// The container finishes it.
@@ -121,6 +147,7 @@ fn steps() -> impl Strategy<Value = Step> {
     prop_oneof![
         3 => prop_oneof![Just(Order::Guild), Just(Order::Message)].prop_map(Step::Happens),
         8 => Just(Step::Read),
+        2 => Just(Step::Heartbeat),
         4 => Just(Step::Open),
         4 => Just(Step::Commit),
         1 => Just(Step::ConnectionDrops),
@@ -139,8 +166,8 @@ struct Runner {
     link: Link,
     generation: Generation,
     epoch: u64,
-    queue: VecDeque<(u64, Event)>,
-    open: Option<(u64, Event)>,
+    queue: VecDeque<ReceivedEvent>,
+    open: Option<ReceivedEvent>,
 }
 
 impl Runner {
@@ -156,17 +183,12 @@ impl Runner {
             epoch: snapshot
                 .session_bootstrap()
                 .map_or(0, SessionBootstrap::session_epoch),
-            queue: VecDeque::new(),
+            queue: snapshot.inbox().to_vec().into(),
             open: None,
         }
     }
 
     fn read(&mut self, gateway: &mut Gateway, plot: &mut MemoryPlot) {
-        // A new session waits for the running turn (DESIGN.md §2.1).
-        let is_ready = gateway.outbox.front().is_some_and(|f| f.contains("READY"));
-        if is_ready && self.open.is_some() {
-            return;
-        }
         let Some(frame) = gateway.outbox.pop_front() else {
             return;
         };
@@ -174,7 +196,15 @@ impl Runner {
             match action {
                 Action::Send(text) => gateway.receive(&text),
                 Action::SaveSession(change) => self.save(change, plot),
-                Action::Deliver(event) => self.queue.push_back((self.epoch, event)),
+                Action::Deliver(event) => {
+                    let payload = event.text().as_bytes().to_vec();
+                    let received = ReceivedEvent::new(event.cursor(self.epoch), payload);
+                    self.keep(&Arrival::Event(received.clone()), plot);
+                    self.queue.push_back(received);
+                }
+                Action::Pass(passed) => {
+                    self.keep(&Arrival::Passed(passed.cursor(self.epoch)), plot);
+                }
                 Action::Reconnect { .. } => gateway.hello(),
                 Action::StartHeartbeat { .. } | Action::CaughtUp | Action::Show(_) => {}
                 other => panic!("unknown action {other:?}"),
@@ -185,35 +215,41 @@ impl Runner {
     fn save(&mut self, change: SessionChange, plot: &mut MemoryPlot) {
         if change == SessionChange::Opened {
             self.epoch = self.epoch.checked_add(1).expect("few epochs");
-            // Events of the lost session can no longer commit.
-            self.queue.clear();
         }
         let saved = self.link.bootstrap(self.epoch).expect("encode");
         plot.save_session_bootstrap(self.generation, &saved.expect("open"))
             .expect("save session");
+        if change == SessionChange::Opened {
+            let start = UpstreamCursor::new(self.epoch, b"1".to_vec());
+            self.link.kept(&start).expect("a sequence number");
+        }
+    }
+
+    fn keep(&mut self, arrival: &Arrival, plot: &mut MemoryPlot) {
+        plot.receive(self.generation, arrival).expect("keep");
+        self.link.kept(arrival.cursor()).expect("a sequence number");
     }
 
     fn open(&mut self, plot: &mut MemoryPlot) {
         if self.open.is_some() {
             return;
         }
-        if let Some((epoch, event)) = self.queue.pop_front() {
-            let trigger = TurnTrigger::Upstream(event.cursor(epoch));
+        if let Some(event) = self.queue.pop_front() {
+            let trigger = TurnTrigger::Upstream(event.cursor().clone());
             let _opened = plot
                 .open_turn(self.generation, plot.committed_pos(), trigger)
                 .expect("the event that comes next is the one that holds the turn");
-            self.open = Some((epoch, event));
+            self.open = Some(event);
         }
     }
 
-    /// Commits the open turn and returns its epoch and frame.
-    fn commit(&mut self, plot: &mut MemoryPlot) -> Option<(u64, String)> {
-        let (epoch, event) = self.open.take()?;
+    /// Commits the open turn and returns its event.
+    fn commit(&mut self, plot: &mut MemoryPlot) -> Option<ReceivedEvent> {
+        let event = self.open.take()?;
         let (from, draft) = (plot.committed_pos(), Draft::new());
         let turn = lenticel_core::TurnId::after(from).expect("few turns");
         let step = CursorAdvance::try_new(from, InputPos::new(turn.get())).expect("forward");
-        let cursor = event.cursor(epoch);
-        let origin = TurnOrigin::Upstream(&cursor);
+        let origin = TurnOrigin::Upstream(event.cursor());
         plot.commit_turn(&TurnCommit::new(
             self.generation,
             turn,
@@ -222,34 +258,53 @@ impl Runner {
             &draft,
         ))
         .expect("commit");
-        Some((epoch, event.text().to_owned()))
+        Some(event)
     }
 }
 
 /// The messages among `log`, which are what the bot must see.
-fn messages(log: &[String]) -> Vec<&String> {
+fn messages(log: &[String]) -> Vec<&[u8]> {
     let is_message = |frame: &&String| frame.contains("MESSAGE_CREATE");
-    log.iter().filter(is_message).collect()
+    log.iter()
+        .filter(is_message)
+        .map(String::as_bytes)
+        .collect()
+}
+
+/// Session and sequence number of an event.
+fn place(event: &ReceivedEvent) -> (u64, u64) {
+    let seq = std::str::from_utf8(event.cursor().cursor()).expect("digits");
+    (
+        event.cursor().session_epoch(),
+        seq.parse().expect("a number"),
+    )
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// Within a session no message is lost, repeated or reordered, and a new
-    /// container always starts from `READY` and the guilds sent so far.
+    /// No message that arrived is lost, repeated or reordered, not even when its session ends.
+    /// The runner itself never causes that end. A new container always starts from `READY` and
+    /// the guilds sent so far.
     #[test]
     fn every_message_commits_once_and_in_order(steps in prop::collection::vec(steps(), 1..150)) {
         let mut plot = MemoryPlot::new();
         let mut gateway = Gateway::default();
         gateway.hello();
         let mut runner = Runner::start(&mut plot);
-        let mut committed: Vec<(u64, String)> = Vec::new();
+        let mut committed: Vec<ReceivedEvent> = Vec::new();
         for step in steps {
             match step {
                 // Nothing is numbered before the first READY.
                 Step::Happens(_) if gateway.log.is_empty() => {}
                 Step::Happens(order) => gateway.something_happens(order),
                 Step::Read => runner.read(&mut gateway, &mut plot),
+                Step::Heartbeat => {
+                    if let Action::Send(beat) = runner.link.heartbeat_due().expect("beat") {
+                        gateway.receive(&beat);
+                        let _answered = runner.link.receive(r#"{"op":11}"#).expect("answer");
+                    }
+                }
                 Step::Open => runner.open(&mut plot),
                 Step::Commit => committed.extend(runner.commit(&mut plot)),
                 Step::ConnectionDrops => {
@@ -262,7 +317,8 @@ proptest! {
                 }
                 Step::SessionExpires => {
                     gateway.session = gateway.session.checked_add(1).expect("few sessions");
-                    gateway.log.clear();
+                    gateway.excused = gateway.excused.saturating_add(1);
+                    gateway.outbox.clear();
                     gateway.hello();
                 }
             }
@@ -274,12 +330,15 @@ proptest! {
             runner.open(&mut plot);
             committed.extend(runner.commit(&mut plot));
         }
-        let seen: Vec<&String> = committed
+        prop_assert!(gateway.lost_sessions.len() <= gateway.excused, "{gateway:?}");
+        let seen: Vec<&[u8]> = committed
             .iter()
-            .filter(|(epoch, _)| *epoch == runner.epoch)
-            .map(|(_, frame)| frame)
+            .filter(|event| event.cursor().session_epoch() == runner.epoch)
+            .map(ReceivedEvent::payload)
             .collect();
         prop_assert_eq!(seen, messages(&gateway.log));
+        let before: Vec<(u64, u64)> = committed.iter().map(place).collect();
+        prop_assert!(before.is_sorted_by(|a, b| a < b), "once and in order: {before:?}");
 
         let sent = gateway.log.iter().filter(|frame| {
             frame.contains("READY") || frame.contains("GUILD_CREATE")
@@ -289,6 +348,7 @@ proptest! {
     }
 }
 
+/// A session whose start is kept.
 fn opened() -> Link {
     let mut link = Link::new(identity());
     let ready = json!({"op": 0, "t": "READY", "s": 1, "d": {
@@ -300,6 +360,10 @@ fn opened() -> Link {
         [Action::SaveSession(SessionChange::Opened)],
         "a new session is saved first"
     );
+    assert!(!link.is_all_kept(), "not yet");
+    link.kept(&UpstreamCursor::new(1, b"1".to_vec()))
+        .expect("a sequence number");
+    assert!(link.is_all_kept(), "now it is");
     link
 }
 

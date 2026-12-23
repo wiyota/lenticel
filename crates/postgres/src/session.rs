@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::error::Error as _;
 
 use lenticel_core::{
-    EffectRecord, EffectSlot, Generation, InputPos, OpenTurn, PlotError, PlotSnapshot, PlotState,
-    SessionBootstrap,
+    Arrival, EffectRecord, EffectSlot, Generation, InputPos, OpenTurn, PlotError, PlotSnapshot,
+    PlotState, ReceivedEvent, SessionBootstrap, UpstreamCursor,
 };
 use postgres::error::SqlState;
 use postgres::{Client, Config, Row, Statement};
@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::sql::{Journal, Movement, Plot, Sequences, UNFENCED};
+use crate::sql::{Journal, Movement, Plot, Sequences, UNFENCED, Waiting};
 
 /// Version of the tables and of the `postcard` encoding in their `bytea` columns.
 const FORMAT: i32 = 1;
@@ -23,8 +23,10 @@ const FORMAT: i32 = 1;
 const DURABLE: &str = "SELECT set_config('synchronous_commit', 'on', false)
     WHERE current_setting('synchronous_commit') = 'off'";
 
-const TABLES_EXIST: &str = "SELECT to_regclass('lenticel.effects') IS NOT NULL";
+const TABLES_EXIST: &str = "SELECT to_regclass('lenticel.inbox') IS NOT NULL";
 
+/// `inbox` has a row for each arrival: one without `event` only moves the resume cursor.
+///
 /// `slot` holds a request's URI, which can be too long for an index, hence `digest`.
 ///
 /// The lock keeps two runners from creating the schema at once.
@@ -49,6 +51,13 @@ const CREATE_TABLES: &str = "
         slot bytea NOT NULL,
         record bytea NOT NULL,
         PRIMARY KEY (plot, digest)
+    );
+    CREATE TABLE IF NOT EXISTS lenticel.inbox (
+        plot text NOT NULL REFERENCES lenticel.plots (name) ON DELETE CASCADE,
+        place bigint NOT NULL,
+        cursor bytea NOT NULL,
+        event bytea,
+        PRIMARY KEY (plot, place)
     );";
 
 const CLAIM: &str = "
@@ -58,6 +67,8 @@ const CLAIM: &str = "
     RETURNING format, generation, input_pos, open_turn, upstream_cursor, session_bootstrap";
 
 const JOURNAL: &str = "SELECT slot, record FROM lenticel.effects WHERE plot = $1";
+
+const INBOX: &str = "SELECT cursor, event FROM lenticel.inbox WHERE plot = $1 ORDER BY place";
 
 const CURRENT: &str = "SELECT generation FROM lenticel.plots WHERE name = $1";
 
@@ -78,6 +89,13 @@ const STORE_EFFECT: &str = "
     WHERE name = $1 AND generation = $2 FOR SHARE
     ON CONFLICT (plot, digest) DO UPDATE SET record = excluded.record";
 
+/// It leaves the row of the Plot alone, which the program's transaction may change next: at the
+/// isolation level `REPEATABLE READ` that would fail after an update by this session.
+const STORE_ARRIVAL: &str = "
+    INSERT INTO lenticel.inbox (plot, place, cursor, event)
+    SELECT name, (SELECT COALESCE(max(place), 0) + 1 FROM lenticel.inbox WHERE plot = $1), $3, $4
+    FROM lenticel.plots WHERE name = $1 AND generation = $2 FOR SHARE";
+
 /// What a change of the [`PlotState`] leaves to write.
 #[derive(Debug)]
 pub(crate) enum Change {
@@ -89,16 +107,37 @@ pub(crate) enum Change {
         slot: Vec<u8>,
         record: Vec<u8>,
     },
+    Arrival {
+        cursor: Vec<u8>,
+        event: Option<Vec<u8>>,
+    },
 }
 
 impl Change {
     pub(crate) fn moved(state: &PlotState, journal: Journal) -> Result<Self, PlotError> {
-        Ok(Self::Moved(Movement::new(
-            state.input_pos().get(),
-            state.open_turn_record().map(encode).transpose()?,
-            state.upstream_cursor().map(encode).transpose()?,
-            journal,
-        )))
+        movement(state, journal).map(Self::Moved)
+    }
+
+    /// The end of a turn. `before` are the events that waited until then, its own first.
+    pub(crate) fn ended(
+        state: &PlotState,
+        mut before: Vec<UpstreamCursor>,
+    ) -> Result<Self, PlotError> {
+        before.truncate(before.len().saturating_sub(state.inbox().len()));
+        let finished = before.iter().map(encode).collect::<Result<_, _>>()?;
+        let to = movement(state, Journal::Prune)?;
+        Ok(Self::Moved(to.finishing(finished)))
+    }
+
+    pub(crate) fn arrival(arrival: &Arrival) -> Result<Self, PlotError> {
+        let event = match arrival {
+            Arrival::Event(event) => Some(event.payload().to_vec()),
+            Arrival::Passed(_) | _ => None,
+        };
+        Ok(Self::Arrival {
+            cursor: encode(arrival.cursor())?,
+            event,
+        })
     }
 
     pub(crate) fn session(bootstrap: &SessionBootstrap) -> Result<Self, PlotError> {
@@ -113,6 +152,21 @@ impl Change {
     }
 }
 
+fn movement(state: &PlotState, journal: Journal) -> Result<Movement, PlotError> {
+    let waiting = if state.inbox().len() == 0 {
+        Waiting::Nothing
+    } else {
+        Waiting::Events
+    };
+    Ok(Movement::new(
+        state.input_pos().get(),
+        state.open_turn_record().map(encode).transpose()?,
+        state.upstream_cursor().map(encode).transpose()?,
+        journal,
+        waiting,
+    ))
+}
+
 /// Connection to the database for the Plot itself.
 pub(crate) struct Session {
     client: Client,
@@ -120,6 +174,7 @@ pub(crate) struct Session {
     current: Statement,
     store_bootstrap: Statement,
     store_effect: Statement,
+    store_arrival: Statement,
 }
 
 impl Session {
@@ -137,12 +192,14 @@ impl Session {
         let mut prepare = |text| client.prepare(text).map_err(|error| failed(&error));
         let current = prepare(CURRENT)?;
         let (store_bootstrap, store_effect) = (prepare(STORE_BOOTSTRAP)?, prepare(STORE_EFFECT)?);
+        let store_arrival = prepare(STORE_ARRIVAL)?;
         let session = Self {
             client,
             plot,
             current,
             store_bootstrap,
             store_effect,
+            store_arrival,
         };
         Ok((session, state, snapshot))
     }
@@ -170,6 +227,10 @@ impl Session {
             Change::Effect { slot, record } => self.client.execute(
                 &self.store_effect,
                 &[&self.plot.name(), &owner, slot, record],
+            ),
+            Change::Arrival { cursor, event } => self.client.execute(
+                &self.store_arrival,
+                &[&self.plot.name(), &owner, cursor, event],
             ),
         }
         .map_err(|error| failed(&error))?;
@@ -241,6 +302,16 @@ fn take_over(
         .iter()
         .map(|row| Ok((decode(row, "slot")?, decode(row, "record")?)))
         .collect::<Result<_, PlotError>>()?;
+    // The row of the Plot has the cursor as of the last turn, later arrivals have newer ones.
+    let mut upstream_cursor = decode_null(&plot, "upstream_cursor")?;
+    let mut inbox = Vec::new();
+    for row in work.query(INBOX, &[&name]).map_err(database)? {
+        let cursor: UpstreamCursor = decode(&row, "cursor")?;
+        if let Some(payload) = column::<Option<Vec<u8>>>(&row, "event")? {
+            inbox.push(ReceivedEvent::new(cursor.clone(), payload));
+        }
+        upstream_cursor = Some(cursor);
+    }
     let input_pos = u64::try_from(column::<i64>(&plot, "input_pos")?)
         .map_err(|error| PlotError::Backend(error.to_string()))?;
     let snapshot = PlotSnapshot::new(
@@ -248,10 +319,8 @@ fn take_over(
         InputPos::new(input_pos),
         decode_null::<OpenTurn>(&plot, "open_turn")?,
     )
-    .with_session_state(
-        decode_null(&plot, "session_bootstrap")?,
-        decode_null(&plot, "upstream_cursor")?,
-    );
+    .with_session_state(decode_null(&plot, "session_bootstrap")?, upstream_cursor)
+    .with_inbox(inbox);
     work.commit().map_err(database)?;
     let _ended = client.query(END_FORMER, &[&name]).map_err(database)?;
     Ok((snapshot, effects))

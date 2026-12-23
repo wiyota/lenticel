@@ -5,11 +5,11 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use lenticel_core::{MemoryPlot, PlotStore as _};
+use lenticel_core::{MemoryPlot, PlotStore as _, UpstreamCursor};
 use lenticel_ws::discord::{Identity, Link, Notice, Stopped, Upstream};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -92,6 +92,7 @@ fn message(seq: u64) -> Value {
 struct Consumer {
     notices: mpsc::Receiver<Notice>,
     commands: mpsc::Sender<String>,
+    kept: watch::Sender<Option<UpstreamCursor>>,
     running: tokio::task::JoinHandle<Stopped>,
 }
 
@@ -99,10 +100,13 @@ impl Consumer {
     fn start(link: Link, epoch: u64, url: &str, room: usize) -> Self {
         let (sender, notices) = mpsc::channel(room);
         let (commands, receiver) = mpsc::channel(8);
-        let running = tokio::spawn(Upstream::new(link, epoch, url).run(sender, receiver));
+        let (kept, all_kept) = watch::channel(None);
+        let upstream = Upstream::new(link, epoch, url);
+        let running = tokio::spawn(upstream.run(sender, receiver, all_kept));
         Self {
             notices,
             commands,
+            kept,
             running,
         }
     }
@@ -110,6 +114,11 @@ impl Consumer {
     async fn next(&mut self) -> Notice {
         let notice = timeout(LIMIT, self.notices.recv()).await;
         notice.expect("in time").expect("still running")
+    }
+
+    fn keep(&self, seq: u64) {
+        let cursor = UpstreamCursor::new(1, seq.to_string().into_bytes());
+        let _former = self.kept.send_replace(Some(cursor));
     }
 
     async fn next_seq(&mut self) -> Vec<u8> {
@@ -147,7 +156,12 @@ async fn a_session_goes_on_over_a_dropped_connection_and_a_new_runner() {
     sent.expect("running");
     assert_eq!(peer.command().await, presence, "command from the container");
 
+    // Discord would forget event 2, so there is no new connection before it is kept.
     drop(peer);
+    consumer.keep(1);
+    let early = timeout(Duration::from_millis(300), discord.listener.accept()).await;
+    assert!(early.is_err(), "event 2 is not kept");
+    consumer.keep(2);
     let mut again = discord.accept(45_000).await;
     assert_eq!(
         again.command().await,
@@ -159,9 +173,11 @@ async fn a_session_goes_on_over_a_dropped_connection_and_a_new_runner() {
         .send(&json!({"op": 0, "t": "RESUMED", "s": 4, "d": {}}))
         .await;
     assert_eq!(consumer.next_seq().await, b"3", "missed event");
+    let passed = Notice::Pass(UpstreamCursor::new(1, b"4".to_vec()));
+    assert_eq!(consumer.next().await, passed, "where the session is");
     assert_eq!(consumer.next().await, Notice::CaughtUp, "resumed");
 
-    // The runner dies before any turn committed.
+    // The runner dies before it kept any event.
     consumer.running.abort();
     let mut plot = MemoryPlot::new();
     let generation = plot.claim().expect("claim").generation();
@@ -187,6 +203,14 @@ async fn a_connection_without_answers_to_heartbeats_is_replaced() {
     let _identify = peer.command().await;
     peer.send(&discord.ready()).await;
     let _saved = consumer.next().await;
+    peer.send(&message(2)).await;
+    assert_eq!(consumer.next_seq().await, b"2", "event 2");
+    assert_eq!(
+        peer.frame().await,
+        json!({"op": 1, "d": null}),
+        "Discord hears of nothing that is not kept"
+    );
+    consumer.keep(2);
 
     let mut next = discord.accept(45_000).await;
     let resumed = next.command().await;

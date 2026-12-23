@@ -1,6 +1,6 @@
 // -*- mode: Bluespec; -*-
 
-/// Deterministic scenario tests exercising Lenticel's v0.5 recovery guarantees.
+/// Deterministic scenario tests exercising Lenticel's recovery guarantees.
 module lenticel_test {
   import lenticel.* from "./lenticel"
 
@@ -58,7 +58,7 @@ module lenticel_test {
       })
 
   /// Session open & epoch-2 reset before first turn commits (v0.3 Review Item 1):
-  /// Epoch 1 opens at 100 and commits Turn 1 (`committedCursorPos == 101`).
+  /// Epoch 1 opens at 100 and commits Turn 1 (`upstreamCursorPos == 101`).
   /// Session then resets to Epoch 2 starting at 500, queues events, and crashes
   /// before Turn 2 commits. `effectiveResumeCursor` resolves to 500 (NOT stale
   /// Epoch 1's 101, and NOT skipping queued Epoch-2 events)!
@@ -77,8 +77,8 @@ module lenticel_test {
       .expect(and {
         safety,
         plot.sessionEpoch == 2,
-        plot.committedCursorEpoch == 1,
-        plot.committedCursorPos == 101,
+        plot.upstreamCursorEpoch == 1,
+        plot.upstreamCursorPos == 101,
         effectiveResumeCursor(plot) == 500,
       })
 
@@ -213,4 +213,50 @@ module lenticel_test {
       .then(openUpstreamTurn(1))
       .then(openNewSession(1, 500))
       .fail()
+
+  /// Upstream forgets two kept events, the runner dies in the turn of the first, and the
+  /// session ends. Both still get their turns, and the first one finds its journal.
+  run keptEventsOutliveRunnerAndSessionTest =
+    init
+      .then(beginClaim)
+      .then(finishClaim(1))
+      .then(openNewSession(1, 100))
+      .then(receiveUpstreamEvent)
+      .then(keepUpstreamEvent(1))
+      .then(openKeptTurn(1))
+      .then(recordFreshIntent(1, 10, 0))
+      .then(transmitToOutside(1, 200))
+      .then(recordEffectOutcome(1))
+      .then(keepUpstreamEvent(1))
+      .then(acknowledgeUpstream)
+      .then(crashWorker(1))
+      .then(beginClaim)
+      .then(finishClaim(2))
+      .expect(and { safety, forgottenCursor == 102, effectiveResumeCursor(plot) == 102 })
+      .then(openNewSession(2, 500))
+      .then(openKeptTurn(2))
+      .expect(and { safety, plot.open.attempts == 2 })
+      .then(replayCompletedEffect(2, 10, 0))
+      .then(commitTurn(2))
+      .then(openKeptTurn(2))
+      .then(commitTurn(2))
+      .expect(and {
+        safety,
+        plot.inputPos == 2,
+        plot.inbox == List(),
+        worldSends.length() == 1,
+        effectiveResumeCursor(plot) == 500,
+      })
+
+  /// A new session need not wait for the running turn of a kept event.
+  run resetDuringKeptTurnTest =
+    init
+      .then(beginClaim)
+      .then(finishClaim(1))
+      .then(openNewSession(1, 100))
+      .then(keepUpstreamEvent(1))
+      .then(openKeptTurn(1))
+      .then(openNewSession(1, 500))
+      .then(commitTurn(1))
+      .expect(and { safety, plot.inputPos == 1, effectiveResumeCursor(plot) == 500 })
 }

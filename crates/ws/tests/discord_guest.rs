@@ -60,9 +60,8 @@ async fn a_container_starts_from_ready_and_the_guilds_with_the_local_address() {
     let guild = json!({"op": 0, "t": "GUILD_CREATE", "s": 2, "d": {"id": "g"}});
     let _saved = link.receive(&ready.to_string()).expect("READY");
     let actions = link.receive(&guild.to_string()).expect("guild");
-    assert_eq!(
-        actions.last(),
-        Some(&Action::Show(guild.to_string())),
+    assert!(
+        actions.contains(&Action::Show(guild.to_string())),
         "a container that is already running sees the guild too"
     );
 
