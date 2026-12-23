@@ -25,6 +25,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "
 lenticel-core = { path = "crates/core", version = "0.0.1" }
 lenticel-http = { path = "crates/http", version = "0.0.1" }
 lenticel-ws = { path = "crates/ws", version = "0.0.1" }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 postgres = "0.19"
 postgres-protocol = "0.6"

@@ -13,6 +13,7 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
+use jiff::Timestamp;
 use lenticel_core::{EffectKey, EffectSlot, FailureKind, RecordedOutcome, RecordedResponse};
 use tokio::time::timeout;
 
@@ -128,7 +129,12 @@ impl Destination {
         EffectKey::new(
             outbound.method.as_str(),
             &outbound.path_and_query,
-            body::digest(&outbound.headers, &outbound.body, self.nonce_of(outbound)),
+            body::digest(
+                &outbound.headers,
+                &outbound.body,
+                self.nonce_of(outbound),
+                Timestamp::now(),
+            ),
         )
     }
 
