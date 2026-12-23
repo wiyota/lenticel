@@ -364,3 +364,23 @@ fn invalid_session_says_whether_to_resume() {
 fn debug_output_hides_the_token() {
     assert!(!format!("{:?}", opened()).contains("real"), "no token");
 }
+
+#[test]
+fn identify_keeps_the_guests_payload_but_not_its_token_or_compression() {
+    let guest = r#"{"token":"placeholder","intents":513,"compress":true}"#;
+    let mut link = Link::new(Identity::new("real", guest).expect("identity"));
+    let hello = r#"{"op":10,"d":{"heartbeat_interval":45000}}"#;
+    let actions = link.receive(hello).expect("Hello");
+    let [
+        Action::StartHeartbeat {
+            interval_ms: 45_000,
+        },
+        Action::Send(identify),
+    ] = actions.as_slice()
+    else {
+        panic!("unexpected actions {actions:?}");
+    };
+    let sent: Value = serde_json::from_str(identify).expect("JSON");
+    let wanted = json!({"op": 2, "d": {"token": "real", "intents": 513, "compress": false}});
+    assert_eq!(sent, wanted, "identify frame");
+}

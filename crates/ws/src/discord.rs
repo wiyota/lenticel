@@ -33,6 +33,8 @@ pub struct Identity {
 impl Identity {
     /// Takes the guest's own `Identify` data and puts the real `token` in it.
     ///
+    /// Payload compression is turned off, because [`Link`] reads text frames.
+    ///
     /// # Errors
     ///
     /// Returns [`LinkError::Malformed`] if `identify` is not a JSON object.
@@ -40,6 +42,7 @@ impl Identity {
         let token = token.into();
         let mut data: serde_json::Map<String, Value> = frame::parse(identify)?;
         let _placeholder = data.insert("token".to_owned(), Value::String(token.clone()));
+        let _wanted = data.insert("compress".to_owned(), Value::Bool(false));
         Ok(Self {
             token,
             identify: frame::raw(&data)?,
