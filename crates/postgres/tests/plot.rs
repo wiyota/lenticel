@@ -4,11 +4,10 @@
 
 #[path = "../../harness/tests/same_as_memory/calls.rs"]
 mod calls;
+#[path = "shared/scratch.rs"]
+mod scratch;
 
 use std::collections::BTreeSet;
-use std::env;
-use std::process;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 
 use calls::Call;
@@ -17,46 +16,8 @@ use lenticel_core::{
     InputPos, PlotError, PlotStore as _, TurnCommit, TurnId, TurnOrigin, TurnTrigger,
     UpstreamCursor,
 };
-use lenticel_postgres::PostgresPlot;
-use postgres::{Client, Config, NoTls};
 use proptest::prelude::*;
-
-/// A Plot of this test alone; its rows are deleted at the end.
-struct Scratch {
-    config: Config,
-    name: String,
-}
-
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let url = env::var("LENTICEL_TEST_POSTGRES")
-            .expect("LENTICEL_TEST_POSTGRES names a PostgreSQL server for tests");
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self {
-            config: url.parse().expect("connection string"),
-            name: format!("test-{}-{number}", process::id()),
-        }
-    }
-
-    fn plot(&self) -> PostgresPlot {
-        PostgresPlot::new(self.config.clone(), self.name.as_str()).expect("plot")
-    }
-
-    fn client(&self) -> Client {
-        self.config.connect(NoTls).expect("connect")
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let delete = "DELETE FROM lenticel.plots WHERE name = $1";
-        let _rows = self
-            .client()
-            .execute(delete, &[&self.name])
-            .expect("delete");
-    }
-}
+use scratch::Scratch;
 
 /// The program's data are tables of its own, so the Plot refuses key-value data.
 fn without_key_values(call: Call) -> Call {
@@ -140,7 +101,7 @@ fn a_lost_connection_ends_the_ownership() {
         .execute(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
              WHERE pid <> pg_backend_pid() AND application_name = $1",
-            &[&scratch.name],
+            &[&scratch.name()],
         )
         .expect("terminate");
     assert_eq!(killed, 1, "the session carries the Plot's name");

@@ -7,11 +7,14 @@ use lenticel_core::{
     EffectRecord, EffectSlot, Generation, InputPos, OpenTurn, PlotError, PlotSnapshot, PlotState,
     SessionBootstrap,
 };
+use postgres::error::SqlState;
 use postgres::{Client, Config, Row, Statement};
 use rustls::ClientConfig;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::sql::{Journal, Movement, Plot, Sequences, UNFENCED};
 
 /// Version of the tables and of the `postcard` encoding in their `bytea` columns.
 const FORMAT: i32 = 1;
@@ -35,7 +38,10 @@ const CREATE_TABLES: &str = "
         input_pos bigint NOT NULL,
         open_turn bytea,
         upstream_cursor bytea,
-        session_bootstrap bytea
+        session_bootstrap bytea,
+        sequences jsonb,
+        data_process integer,
+        data_since timestamptz
     );
     CREATE TABLE IF NOT EXISTS lenticel.effects (
         plot text NOT NULL REFERENCES lenticel.plots (name) ON DELETE CASCADE,
@@ -55,15 +61,12 @@ const JOURNAL: &str = "SELECT slot, record FROM lenticel.effects WHERE plot = $1
 
 const CURRENT: &str = "SELECT generation FROM lenticel.plots WHERE name = $1";
 
-const MOVE: &str = "
-    WITH fenced AS (
-        UPDATE lenticel.plots SET input_pos = $3, open_turn = $4, upstream_cursor = $5
-        WHERE name = $1 AND generation = $2
-        RETURNING name
-    ), pruned AS (
-        DELETE FROM lenticel.effects USING fenced WHERE plot = fenced.name AND $6
-    )
-    SELECT name FROM fenced";
+/// Ends the statements an earlier owner still runs, or it could hold rows for as long as it lives.
+const END_FORMER: &str = "
+    SELECT pg_terminate_backend(activity.pid)
+    FROM lenticel.plots JOIN pg_stat_activity AS activity
+        ON activity.pid = data_process AND activity.backend_start = data_since
+    WHERE name = $1";
 
 const STORE_BOOTSTRAP: &str = "
     UPDATE lenticel.plots SET session_bootstrap = $3 WHERE name = $1 AND generation = $2";
@@ -75,24 +78,12 @@ const STORE_EFFECT: &str = "
     WHERE name = $1 AND generation = $2 FOR SHARE
     ON CONFLICT (plot, digest) DO UPDATE SET record = excluded.record";
 
-/// What happens to the journal when the position or the open turn changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Journal {
-    Keep,
-    Prune,
-}
-
 /// What a change of the [`PlotState`] leaves to write.
 #[derive(Debug)]
 pub(crate) enum Change {
     /// Nothing, but the caller must still own the Plot.
     Unchanged,
-    Moved {
-        input_pos: i64,
-        open_turn: Option<Vec<u8>>,
-        upstream_cursor: Option<Vec<u8>>,
-        journal: Journal,
-    },
+    Moved(Movement),
     Session(Vec<u8>),
     Effect {
         slot: Vec<u8>,
@@ -102,12 +93,12 @@ pub(crate) enum Change {
 
 impl Change {
     pub(crate) fn moved(state: &PlotState, journal: Journal) -> Result<Self, PlotError> {
-        Ok(Self::Moved {
-            input_pos: stored(state.input_pos().get())?,
-            open_turn: state.open_turn_record().map(encode).transpose()?,
-            upstream_cursor: state.upstream_cursor().map(encode).transpose()?,
+        Ok(Self::Moved(Movement::new(
+            state.input_pos().get(),
+            state.open_turn_record().map(encode).transpose()?,
+            state.upstream_cursor().map(encode).transpose()?,
             journal,
-        })
+        )))
     }
 
     pub(crate) fn session(bootstrap: &SessionBootstrap) -> Result<Self, PlotError> {
@@ -122,12 +113,11 @@ impl Change {
     }
 }
 
-/// Connection to the database on behalf of the Plot `name`.
+/// Connection to the database for the Plot itself.
 pub(crate) struct Session {
     client: Client,
-    name: String,
+    plot: Plot,
     current: Statement,
-    moved: Statement,
     store_bootstrap: Statement,
     store_effect: Statement,
 }
@@ -137,21 +127,20 @@ impl Session {
     pub(crate) fn claim(
         config: &Config,
         tls: ClientConfig,
-        name: String,
+        plot: Plot,
     ) -> Result<(Self, PlotState, PlotSnapshot), PlotError> {
         let mut client = config
             .connect(MakeRustlsConnect::new(tls))
             .map_err(|error| failed(&error))?;
-        let (snapshot, effects) = take_over(&mut client, &name)?;
+        let (snapshot, effects) = take_over(&mut client, plot.name())?;
         let state = PlotState::claimed(snapshot.clone(), effects);
         let mut prepare = |text| client.prepare(text).map_err(|error| failed(&error));
-        let (current, moved) = (prepare(CURRENT)?, prepare(MOVE)?);
+        let current = prepare(CURRENT)?;
         let (store_bootstrap, store_effect) = (prepare(STORE_BOOTSTRAP)?, prepare(STORE_EFFECT)?);
         let session = Self {
             client,
-            name,
+            plot,
             current,
-            moved,
             store_bootstrap,
             store_effect,
         };
@@ -167,31 +156,21 @@ impl Session {
         let owner = stored(generation.get())?;
         let written = match change {
             Change::Unchanged => return self.verify(generation),
-            Change::Moved {
-                input_pos,
-                open_turn,
-                upstream_cursor,
-                journal,
-            } => {
-                let prune = *journal == Journal::Prune;
-                self.client.execute(
-                    &self.moved,
-                    &[
-                        &self.name,
-                        &owner,
-                        input_pos,
-                        open_turn,
-                        upstream_cursor,
-                        &prune,
-                    ],
-                )
+            Change::Moved(to) => {
+                let sql = self.plot.movement(generation, to);
+                match self.client.batch_execute(&sql) {
+                    Err(error) if error.code().map(SqlState::code) == Some(UNFENCED) => Ok(0),
+                    done => done.map(|()| 1),
+                }
             }
-            Change::Session(bootstrap) => self
-                .client
-                .execute(&self.store_bootstrap, &[&self.name, &owner, bootstrap]),
-            Change::Effect { slot, record } => self
-                .client
-                .execute(&self.store_effect, &[&self.name, &owner, slot, record]),
+            Change::Session(bootstrap) => self.client.execute(
+                &self.store_bootstrap,
+                &[&self.plot.name(), &owner, bootstrap],
+            ),
+            Change::Effect { slot, record } => self.client.execute(
+                &self.store_effect,
+                &[&self.plot.name(), &owner, slot, record],
+            ),
         }
         .map_err(|error| failed(&error))?;
         if written == 0 {
@@ -204,10 +183,22 @@ impl Session {
         Ok(())
     }
 
+    /// Notes where the open turn found the sequences it used so far.
+    pub(crate) fn save_sequences(
+        &mut self,
+        generation: Generation,
+        before: &Sequences,
+    ) -> Result<(), PlotError> {
+        let sql = self.plot.save_sequences(generation, before);
+        self.client
+            .batch_execute(&sql)
+            .map_err(|error| failed(&error))
+    }
+
     fn verify(&mut self, attempted: Generation) -> Result<(), PlotError> {
         let row = self
             .client
-            .query_opt(&self.current, &[&self.name])
+            .query_opt(&self.current, &[&self.plot.name()])
             .map_err(|error| failed(&error))?;
         let current = row
             .map(|found| column(&found, "generation").and_then(generation_of))
@@ -262,6 +253,7 @@ fn take_over(
         decode_null(&plot, "upstream_cursor")?,
     );
     work.commit().map_err(database)?;
+    let _ended = client.query(END_FORMER, &[&name]).map_err(database)?;
     Ok((snapshot, effects))
 }
 
