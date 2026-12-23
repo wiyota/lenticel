@@ -8,6 +8,7 @@ use lenticel_core::{
     IntentOutcome, OpenedTurn, PlotError, PlotSnapshot, PlotState, PlotStore, RecordedOutcome,
     SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
+use lenticel_tls::public_authorities;
 use postgres::Config;
 use rustls::ClientConfig;
 
@@ -17,7 +18,6 @@ use crate::link::Link;
 use crate::port::Port;
 use crate::session::{Change, Session};
 use crate::sql::{Journal, Plot};
-use crate::tls::public_authorities;
 
 /// Plot of one Worker in a `PostgreSQL` database.
 ///
@@ -66,7 +66,7 @@ impl PostgresPlot {
         let _config = config.application_name(&name);
         Ok(Self {
             config,
-            tls: public_authorities()?,
+            tls: public_authorities().map_err(|error| PlotError::Backend(error.to_string()))?,
             plot: Plot::new(name),
             port: None,
             owned: None,

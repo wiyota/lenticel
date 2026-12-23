@@ -46,6 +46,9 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
 - [`hooks/python`](hooks/python): The same for asyncio programs in Python.
 - [`crates/postgres`](crates/postgres): Data port. Keeps the Plot in the program's own
   PostgreSQL database, and commits what a turn writes there together with its position.
+- [`crates/redis`](crates/redis): Stands between a program and its Redis server. Records the
+  reply of each command in a turn there, and gives the same one when the turn runs again.
+- [`crates/tls`](crates/tls): TLS settings that the ports share.
 - [`crates/harness`](crates/harness): Test bench for the falsification
   experiments. `lenticel-plotd` keeps a `MemoryPlot` in its own process, so it
   outlives runners killed by an experiment.
