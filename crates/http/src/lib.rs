@@ -4,10 +4,12 @@
 //! service. [`TurnEffects`] decides for each one whether it goes out, is
 //! answered from the journal of an earlier attempt, or has to wait.
 
+mod body;
 mod effects;
 mod exchange;
 mod port;
 
+pub use body::NonceField;
 pub use effects::{EffectError, RequestId, Step, TurnEffects};
 pub use exchange::{Destination, DestinationError};
 pub use port::{EffectPort, PortEvent};

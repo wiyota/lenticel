@@ -105,7 +105,7 @@ impl Discord {
             }
             assert!(text.contains("authorization: Bot real\r\n"), "{text}");
             let content = text.rsplit_once(r#""content":""#).expect("content").1;
-            let content = content.trim_end_matches("\"}").to_owned();
+            let content = content.split_once('"').expect("end").0.to_owned();
             self.state
                 .lock()
                 .expect("lock")

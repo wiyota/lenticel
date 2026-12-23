@@ -8,6 +8,7 @@ use lenticel_core::{
     IntentOutcome, OpenedTurn, PlotError, PlotStore, RecordedOutcome, ReplayDecision, TurnId,
     decide_turn_replay,
 };
+use sha2::{Digest as _, Sha256};
 
 /// One request of the container, in the order they arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -78,6 +79,8 @@ pub struct TurnEffects {
     next_request: u64,
     sending: BTreeMap<RequestId, EffectSlot>,
     held: BTreeMap<RequestId, Effect>,
+    /// Digest of the event, if it is known.
+    event: Option<[u8; 32]>,
 }
 
 impl TurnEffects {
@@ -94,7 +97,24 @@ impl TurnEffects {
             next_request: 0,
             sending: BTreeMap::new(),
             held: BTreeMap::new(),
+            event: None,
         }
+    }
+
+    /// Names the event of the turn, so that a repeated request can be recognized.
+    ///
+    /// `event` has to be the same each time this event is delivered and unlike
+    /// all others, also those of other programs with the same credentials. The
+    /// whole event fits if it has an id.
+    #[must_use]
+    pub fn for_event(mut self, event: &[u8]) -> Self {
+        self.event = Some(Sha256::digest(event).into());
+        self
+    }
+
+    /// The event and the slot of a request that is being sent.
+    pub(crate) fn origin(&self, request: RequestId) -> Option<(&[u8; 32], &EffectSlot)> {
+        self.event.as_ref().zip(self.sending.get(&request))
     }
 
     /// The container asks for `key`.

@@ -18,7 +18,7 @@ function dieOnce(text) {
 const reply = (content) => fetch(`${API}/channels/1/messages`, {
   method: 'POST',
   headers: { authorization: 'Bot placeholder', 'content-type': 'application/json' },
-  body: JSON.stringify({ content }),
+  body: JSON.stringify({ content, nonce: String(Math.random()) }),
 }).then((response) => response.json());
 
 async function handle({ content }) {

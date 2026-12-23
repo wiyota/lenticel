@@ -17,6 +17,7 @@ hyper-rustls.workspace = true
 hyper-util.workspace = true
 lenticel-core.workspace = true
 rustls.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true

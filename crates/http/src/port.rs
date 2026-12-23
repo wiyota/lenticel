@@ -184,7 +184,7 @@ impl EffectPort {
             });
             return Ok(());
         };
-        let (request, steps) = turn.ask(store, outbound.key())?;
+        let (request, steps) = turn.ask(store, self.sender.destination().key(&outbound))?;
         let _absent = self.waiting.insert(request, (outbound, reply));
         for step in steps {
             match step {
@@ -205,7 +205,11 @@ impl EffectPort {
         let Some((outbound, _)) = self.waiting.get(&request) else {
             return;
         };
-        let (sender, outbound) = (self.sender.clone(), outbound.clone());
+        let mut outbound = outbound.clone();
+        if let Some((seed, slot)) = self.turn.as_ref().and_then(|turn| turn.origin(request)) {
+            outbound = self.sender.destination().stamped(outbound, seed, slot);
+        }
+        let sender = self.sender.clone();
         let _exchange = self
             .exchanges
             .spawn(async move { Event::Finished(request, sender.send(outbound).await) });
