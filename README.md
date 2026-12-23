@@ -52,6 +52,8 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
 - [`crates/harness`](crates/harness): Test bench for the falsification
   experiments. `lenticel-plotd` keeps a `MemoryPlot` in its own process, so it
   outlives runners killed by an experiment.
+- [`trials/discord`](trials/discord): Kills a bot at a real Discord again and again, and counts
+  its answers.
 - [`specs/lenticel.qnt`](specs/lenticel.qnt): Formal Quint specification of
   generation fencing, mid-turn effect journaling, and end-of-turn atomic commit,
   paired with [`specs/lenticel_test.qnt`](specs/lenticel_test.qnt).
