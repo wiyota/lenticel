@@ -1,16 +1,20 @@
 //! What makes two requests the same although their bodies differ.
 //!
 //! Client libraries put random values in a body: the boundary of a multipart
-//! body, and the nonce by which the service recognizes a repeated request. An
-//! attempt after a crash has other random values for the same request.
+//! body, and the nonce by which the service recognizes a repeated request.
+//! Programs put in the current time. An attempt after a crash has other values
+//! for the same request.
 
 use std::ops::Range;
 
 use hyper::body::Bytes;
 use hyper::header::{self, HeaderMap};
+use jiff::Timestamp;
 use lenticel_core::EffectSlot;
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
+
+use crate::moment::without_now;
 
 /// Part of a multipart body that holds the JSON object.
 const JSON_PART: &[u8] = b"name=\"payload_json\"";
@@ -85,13 +89,21 @@ impl WithObject {
     }
 }
 
-/// Digest of what stays the same in `body` when the program sends the request again.
-pub(crate) fn digest(headers: &HeaderMap, body: &[u8], nonce: Option<&NonceField>) -> [u8; 32] {
+/// Digest of what stays the same in `body`, sent `now`, when the program sends the request again.
+pub(crate) fn digest(
+    headers: &HeaderMap,
+    body: &[u8],
+    nonce: Option<&NonceField>,
+    now: Timestamp,
+) -> [u8; 32] {
     let boundary = boundary(headers);
     let mut digest = Sha256::new();
-    let mut add = |bytes: &[u8]| match boundary {
-        Some(boundary) => add_without(&mut digest, bytes, boundary.as_bytes()),
-        None => digest.update(bytes),
+    let mut add = |bytes: &[u8]| {
+        let bytes = without_now(bytes, now);
+        match boundary {
+            Some(boundary) => add_without(&mut digest, &bytes, boundary.as_bytes()),
+            None => digest.update(&bytes),
+        }
     };
     let found = nonce.and_then(|nonce| Some((nonce, WithObject::find(headers, body)?)));
     if let Some((field, mut found)) = found {
