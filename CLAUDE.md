@@ -44,6 +44,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 (cd hooks/node && node --test)
+(cd hooks/python && python3 -m unittest discover -s tests)
 quint typecheck specs/lenticel.qnt
 quint test --backend typescript specs/lenticel_test.qnt
 quint run --backend typescript --max-samples 2000 --max-steps 30 --invariant safety specs/lenticel.qnt

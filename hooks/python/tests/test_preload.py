@@ -1,0 +1,149 @@
+"""Runs small programs with the preload. Needs nothing but the standard library."""
+
+import http.server
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HOOK = Path(__file__).parent.parent
+
+
+def start(source: str, **env: str) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-c", source],
+        env={**os.environ, "PYTHONPATH": str(HOOK), "no_proxy": "*", **env},
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+
+
+def listen() -> tuple[socket.socket, str]:
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(20)
+    return listener, f"127.0.0.1:{listener.getsockname()[1]}"
+
+
+class Echo(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        body = f"{self.headers['host']}{self.path}".encode()
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class Redirect(unittest.TestCase):
+    def test_every_way_to_connect_reaches_lenticel(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = f"127.0.0.1:{server.server_port}"
+        program = start(
+            """
+import asyncio, http.client, ssl, urllib.request
+print(urllib.request.urlopen('https://api.example.com/urllib').read().decode())
+print(urllib.request.urlopen('http://example.org/plain').read().decode())
+client = http.client.HTTPSConnection('api.example.com')
+client.request('GET', '/client')
+print(client.getresponse().read().decode())
+async def main():
+    reader, writer = await asyncio.open_connection('api.example.com', 443, ssl=ssl.create_default_context())
+    writer.write(b'GET /asyncio HTTP/1.1\\r\\nhost: streams\\r\\nconnection: close\\r\\n\\r\\n')
+    print((await reader.read()).decode().rpartition('\\r\\n')[2])
+asyncio.run(main())
+""",
+            LENTICEL_ROUTES=f"*.example.com={address},example.org={address}",
+        )
+        output, _ = program.communicate(timeout=30)
+        wanted = [
+            "api.example.com/urllib",
+            "example.org/plain",
+            "api.example.com/client",
+            "streams/asyncio",
+        ]
+        self.assertEqual(output.splitlines(), wanted)
+
+
+class TurnEnds(unittest.TestCase):
+    def setUp(self):
+        events, events_at = listen()
+        control, control_at = listen()
+        self.program = start(
+            """
+import asyncio
+async def child(name):
+    await asyncio.sleep(0.1)
+    print('child', name, flush=True)
+async def handle(name):
+    loop = asyncio.get_running_loop()
+    loop.call_later(60, print, 'a timeout that is never reached')
+    await asyncio.sleep(0.05)
+    asyncio.create_task(child(name))
+    print('handled', name, flush=True)
+async def background():
+    while True:
+        await asyncio.sleep(0.01)
+async def main():
+    keep = asyncio.create_task(background())
+    reader, _ = await asyncio.open_connection('events.example.com', 80)
+    while line := await reader.readline():
+        if line != b'nothing\\n':
+            asyncio.create_task(handle(line.decode().strip()))
+asyncio.run(main())
+""",
+            LENTICEL_EVENTS=f"events.example.com={events_at}",
+            LENTICEL_CONTROL=control_at,
+        )
+        self.addCleanup(self.program.stdout.close)
+        self.addCleanup(self.program.wait)
+        self.addCleanup(self.program.kill)
+        self.runner = control.accept()[0]
+        self.source = events.accept()[0]
+        self.reports = self.runner.makefile("r")
+        for item in (events, control, self.runner, self.source, self.reports):
+            self.addCleanup(item.close)
+        self.runner.settimeout(20)
+
+    def turn(self, name: str, event: str) -> float:
+        """Runs one turn and returns how long the runner had to wait for its end."""
+        self.runner.sendall(f"begin {name}\n".encode())
+        self.assertEqual(self.reports.readline(), f"begun {name}\n")
+        self.source.sendall(f"{event}\n".encode())
+        time.sleep(0.02)
+        start = time.monotonic()
+        self.runner.sendall(f"wait {name}\n".encode())
+        self.assertEqual(self.reports.readline(), f"idle {name}\n")
+        return time.monotonic() - start
+
+    def test_a_turn_lasts_until_its_tasks_are_over(self):
+        for name in ("1", "2"):
+            self.assertGreater(self.turn(name, name), 0.1)
+            printed = [self.program.stdout.readline().strip() for _ in range(2)]
+            self.assertEqual(printed, [f"handled {name}", f"child {name}"])
+        self.assertLess(self.turn("3", "nothing"), 0.05)
+
+    def test_the_task_that_reads_events_may_handle_them_itself(self):
+        for name in ("1", "2"):
+            self.assertGreater(self.turn(name, "inline"), 0.06)
+        self.assertLess(self.turn("3", "nothing"), 0.05)
+
+    def test_the_program_dies_with_the_runner(self):
+        self.reports.close()
+        self.runner.shutdown(socket.SHUT_RDWR)
+        self.runner.close()
+        self.assertEqual(self.program.wait(timeout=20), -9)
+
+
+if __name__ == "__main__":
+    unittest.main()
