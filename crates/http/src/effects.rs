@@ -169,6 +169,12 @@ impl TurnEffects {
         !self.sending.is_empty()
     }
 
+    /// Whether a request waits for one that an earlier attempt sent and this one has not asked for.
+    #[must_use]
+    pub fn is_holding(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     /// The container finished the turn: returns what [`lenticel_core::TurnCommit::with_consumed`] takes.
     ///
     /// # Errors

@@ -3,6 +3,7 @@
 // Messages: "say x" is answered; "die-before x" and "die-after x" also kill the
 // bot before or after the answer, and "die-during x" while it is being sent, but
 // only the first time; "poison" always does;
+// "differ x" dies after its answer, and answers something else afterwards;
 // "hang" never finishes; "twice x" is answered twice in parallel.
 import { existsSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -24,6 +25,10 @@ const reply = (content) => fetch(`${API}/channels/1/messages`, {
 async function handle({ content }) {
   const [verb, name] = content.split(' ');
   if (verb === 'poison') die();
+  if (verb === 'differ') {
+    await reply(existsSync(`${process.env.MARKS}/differ_${name}`) ? 'something else' : name);
+    dieOnce(content);
+  }
   if (verb === 'hang') await sleep(3_600_000);
   if (verb === 'die-before') dieOnce(content);
   await sleep(5);
