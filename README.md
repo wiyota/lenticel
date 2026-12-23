@@ -37,8 +37,8 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   reference in-memory `MemoryPlot`.
 - [`crates/ws`](crates/ws): Connection port. Keeps a Discord Gateway session connected
   and serves the container a local Gateway in its place.
-- [`crates/http`](crates/http): Effect port. Decides which outbound requests of a turn go
-  out and which are answered from the journal; the proxy itself is not there yet.
+- [`crates/http`](crates/http): Effect port. Sends the container's requests to one service,
+  and answers a rerun from the journal instead of sending them again.
 - [`crates/harness`](crates/harness): Test bench for the falsification
   experiments. `lenticel-plotd` keeps a `MemoryPlot` in its own process, so it
   outlives runners killed by an experiment.
