@@ -43,6 +43,7 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   time, committed with its position, started again when it dies.
 - [`hooks/node`](hooks/node): Preload for Node.js programs. Points their connections at
   Lenticel and tells when a turn is over.
+- [`hooks/python`](hooks/python): The same for asyncio programs in Python.
 - [`crates/harness`](crates/harness): Test bench for the falsification
   experiments. `lenticel-plotd` keeps a `MemoryPlot` in its own process, so it
   outlives runners killed by an experiment.

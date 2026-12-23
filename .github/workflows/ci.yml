@@ -59,6 +59,21 @@ jobs:
         working-directory: hooks/node
         run: node --test
 
+  hooks-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Tests
+        working-directory: hooks/python
+        run: python -m unittest discover -s tests
+
   quint:
     runs-on: ubuntu-latest
     timeout-minutes: 15

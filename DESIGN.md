@@ -352,7 +352,7 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
 | `crates/runner` | `lenticel-runner` | **Implemented for a child process and Discord:** `run` starts the program, delivers one event at a time, commits each turn with its cursor, and kills, re-claims and restarts on any failure; an event that fails too often stops the runner. Drafts stay empty until there is a Data port. Whole scope — Container supervisor (netns / OCI), socket wiring, one-turn-at-a-time coordinator, mandatory `SIGKILL` + fresh `claim()` (`g + 1`) on any `PlotError`. |
 | `crates/harness` | `lenticel-harness` | **Store implemented:** `lenticel-plotd` serves a `MemoryPlot` over a Unix socket and `RemotePlot` is its `PlotStore` client, so the Plot outlives killed runners. Planned: chaos runner executing Experiments 1–5. |
 | `hooks/node` | `@lenticel/node-preload` | **Implemented** (`--require`): redirects connections to named hosts whatever library opens them, and answers over a control socket when a turn is over. Optional Node.js `--import` module tracking turn completion and background timer separation via `AsyncLocalStorage`. |
-| `hooks/python` | `lenticel-python-preload` | Optional Python `sitecustomize` module tracking `asyncio` turns via `contextvars`. |
+| `hooks/python` | `lenticel-python-preload` | **Implemented** (`sitecustomize` on `PYTHONPATH`): the same for `asyncio` programs. Follows which callback caused which, because context variables cannot tell the event that woke a long-lived reader task. |
 
 ### 6.2 Ordered Implementation Milestones
 
