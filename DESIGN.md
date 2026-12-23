@@ -335,6 +335,16 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
   - **Schedule 1a (Container kill):** `SIGKILL` only the guest Node container every 5–15 s while `lenticel-harness` stays up.
   - **Schedule 1b (Full runner + container kill):** `lenticel-harness` runs `MemoryPlot` inside a **separate long-lived store daemon process over a local Unix domain socket** (so `MemoryPlot` outlives killed runners without waiting for Milestone 3's OleaphDB adapter) and `SIGKILL`s **both** the Lenticel runner process and the guest container—including right after session open/reset before any turn commits, while multiple events are queued, and while a timer turn is open—restarting a fresh Lenticel runner connected to the store socket.
 - **Measures:** Upstream Discord session drops / re-identifies, missed or duplicated inbound messages, warm-cache errors after `SessionBootstrap` replay, and lines of bot code changed (target: **0**).
+- **Results at a real Discord (2026-12-23, schedule 1b, [`trials/discord`](trials/discord)):** a small `discord.js` bot answers each message, edits the answer and adds a reaction, and sends a file with every fifth.
+
+  | Events are held by | Messages | Runner lives | Kills | Handled once | Lost or incomplete | Answered twice |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Discord, until the turn commits | 30 | 3–9 s | 12 | 25 | 5 | 0 |
+  | Discord, until the turn commits | 40 | 1.5–4 s | 34 | 3 | 37 | 0 |
+  | The Plot, from their arrival (§2.1) | 30 | 3–9 s | 12 | 30 | 0 | 0 |
+  | The Plot, from their arrival (§2.1) | 40 | 1.5–4 s | 34 | 40 | 0 | 0 |
+
+  With the events in the Plot, 46 kills led to 46 resumed connections and no new session; 18 kills hit an open turn, and each of those turns ended at its second attempt. The simulated Discord had missed the difference because it sent events again as often as it was asked.
 - **Falsification threshold:** Trouble if `discord.js` rejects gateway URL rewriting, fails on replayed `SessionBootstrap` frames after a runner kill, or requires vendor library patches.
 
 ### Experiment 2: Preload Turn Attribution & Redis Command Census Across Five Real OSS Programs
