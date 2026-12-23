@@ -14,6 +14,9 @@ function attach(address, turns) {
   socket.on('error', (error) => {
     process.stderr.write(`lenticel: lost the runner: ${error.message}\n`);
   });
+  // Without the runner nothing this program does can be recorded, and a new one
+  // will be started for the same work.
+  socket.on('close', () => process.kill(process.pid, 'SIGKILL'));
   socket.on('data', (chunk) => {
     const lines = (rest + chunk).split('\n');
     rest = lines.pop();

@@ -3,6 +3,7 @@
 #![cfg(test)]
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use lenticel_core::SessionBootstrap;
 use lenticel_ws::discord::{
     Action, GuestConnection, GuestEvent, GuestListener, Identity, Link, LinkError,
 };
@@ -46,10 +47,10 @@ async fn connected() -> (Container, GuestConnection) {
 async fn a_container_starts_from_ready_and_the_guilds_with_the_local_address() {
     let (mut container, mut guest) = connected().await;
     let mut link = Link::new(Identity::new("real", "{}").expect("identity"));
-    assert_eq!(
-        guest.start(link.bootstrap_frames()),
-        Err(LinkError::NoSession),
-        "nothing to start from yet"
+    let foreign = SessionBootstrap::new(1, Vec::new(), Vec::new(), b"[]".to_vec());
+    assert!(
+        matches!(guest.start(&foreign), Err(LinkError::Malformed(_))),
+        "nothing to start from"
     );
 
     let mut ready = json!({"op": 0, "t": "READY", "s": 1, "d": {
@@ -65,7 +66,8 @@ async fn a_container_starts_from_ready_and_the_guilds_with_the_local_address() {
         "a container that is already running sees the guild too"
     );
 
-    guest.start(link.bootstrap_frames()).expect("start");
+    let saved = link.bootstrap(1).expect("encode").expect("open");
+    guest.start(&saved).expect("start");
     let event = json!({"op": 0, "t": "MESSAGE_CREATE", "s": 3, "d": {}});
     guest.push(event.to_string());
     guest.flush().await.expect("send");

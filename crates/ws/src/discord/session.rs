@@ -72,6 +72,11 @@ fn decode_text(bytes: &[u8]) -> Result<&str, LinkError> {
     std::str::from_utf8(bytes).map_err(|error| LinkError::Malformed(error.to_string()))
 }
 
+/// Reads what [`Session::save`] wrote: `READY`, then the guilds.
+pub(super) fn saved_frames(bundle: &[u8]) -> Result<Vec<String>, LinkError> {
+    parse(decode_text(bundle)?)
+}
+
 impl Session {
     pub(super) fn open(ready: &Dispatch<'_>, text: &str) -> Result<Self, LinkError> {
         let Ready { address, guilds } = ready.data()?;
@@ -86,7 +91,7 @@ impl Session {
 
     /// Rebuilds the session from its saved frames, positioned at the saved cursor.
     pub(super) fn restore(saved: ResumePoint<'_>) -> Result<Self, LinkError> {
-        let frames: Vec<String> = parse(decode_text(saved.bootstrap_frame_bundle())?)?;
+        let frames = saved_frames(saved.bootstrap_frame_bundle())?;
         let mut frames = frames.iter();
         let mut session = match frames.next().map(|text| (Frame::read(text), text)) {
             Some((Ok(Frame::Dispatch(ready)), text)) => Self::open(&ready, text)?,

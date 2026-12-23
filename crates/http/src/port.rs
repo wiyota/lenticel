@@ -92,6 +92,30 @@ impl EffectPort {
         self.turn = Some(effects);
     }
 
+    /// Whether a request of the turn has no outcome yet, so that the turn cannot end.
+    #[must_use]
+    pub fn is_sending(&self) -> bool {
+        self.turn.as_ref().is_some_and(TurnEffects::is_sending)
+    }
+
+    /// The container is dead: records the outcomes of the requests it left behind.
+    ///
+    /// Called before the next generation is claimed, this leaves no request
+    /// that may or may not have been sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EffectError`] if an outcome cannot be recorded.
+    pub async fn settle(&mut self, store: &mut impl PlotStore) -> Result<(), EffectError> {
+        while self.is_sending() {
+            let Some(finished) = self.exchanges.join_next().await else {
+                break;
+            };
+            self.handle(store, PortEvent(finished.unwrap_or(Event::Untracked)))?;
+        }
+        Ok(())
+    }
+
     /// Ends the turn and returns what [`lenticel_core::TurnCommit::with_consumed`] takes.
     ///
     /// # Errors

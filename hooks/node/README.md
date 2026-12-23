@@ -32,6 +32,9 @@ The runner sends the event between the two, and `wait` only once the program has
 knows that from a WebSocket ping sent right after the event: the client answers it after it has
 dispatched the event.
 
+If the control connection closes, the program kills itself: the runner is gone, and another one takes
+over the work.
+
 ## Known limits
 
 - A promise that never settles keeps the turn open until the runner's timeout.
