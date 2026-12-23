@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::effects::{EffectError, RequestId, Step, TurnEffects};
-use crate::exchange::{Cause, Destination, DestinationError, Outbound, Sender};
+use crate::exchange::{Cause, DestinationError, Destinations, Outbound, Sender};
 
 /// Largest request accepted from the container.
 const LARGEST_REQUEST: usize = 32 * 1024 * 1024;
@@ -43,7 +43,7 @@ enum Event {
     Untracked,
 }
 
-/// Serves one container: its requests to one [`Destination`].
+/// Serves one container: its requests to the [`Destinations`].
 ///
 /// Requests during a turn belong to that turn and go through its journal,
 /// unless their header `lenticel-turn` says `none`. Those and requests between
@@ -55,6 +55,7 @@ enum Event {
 pub struct EffectPort {
     generation: Generation,
     sender: Sender,
+    destinations: Destinations,
     arrivals: mpsc::Receiver<(Outbound, Reply)>,
     exchanges: JoinSet<Event>,
     turn: Option<TurnEffects>,
@@ -72,14 +73,15 @@ impl EffectPort {
     pub fn new(
         generation: Generation,
         listener: TcpListener,
-        destination: Destination,
+        destinations: Destinations,
     ) -> Result<Self, DestinationError> {
         let (queue, arrivals) = mpsc::channel(QUEUE);
         let mut server = JoinSet::new();
         let _serving = server.spawn(serve(listener, queue));
         Ok(Self {
             generation,
-            sender: Sender::new(destination)?,
+            sender: Sender::new()?,
+            destinations,
             arrivals,
             exchanges: JoinSet::new(),
             turn: None,
@@ -172,22 +174,27 @@ impl EffectPort {
         outbound: Outbound,
         reply: Reply,
     ) -> Result<(), EffectError> {
-        if let Some(response) = self.sender.destination().answer(&outbound) {
+        let Some(destination) = self.destinations.of(&outbound) else {
+            tracing::warn!(?outbound, "request for a host that is not a destination");
+            respond(reply, misdirected());
+            return Ok(());
+        };
+        if let Some(response) = destination.answer(&outbound) {
             respond(reply, RecordedOutcome::Response(response.clone()));
             return Ok(());
         }
         let turn = self.turn.as_mut();
         let Some(turn) = turn.filter(|_| outbound.cause() == Cause::Turn) else {
             store.verify_generation(self.generation)?;
-            tracing::debug!(request = %self.sender.destination().key(&outbound), "request outside of a turn");
-            let sender = self.sender.clone();
+            tracing::debug!(request = %destination.key(&outbound), "request outside of a turn");
+            let (sender, destination) = (self.sender.clone(), destination.clone());
             let _exchange = self.exchanges.spawn(async move {
-                respond(reply, sender.send(outbound).await);
+                respond(reply, sender.send(&destination, outbound).await);
                 Event::Untracked
             });
             return Ok(());
         };
-        let (request, steps) = turn.ask(store, self.sender.destination().key(&outbound))?;
+        let (request, steps) = turn.ask(store, destination.key(&outbound))?;
         let _absent = self.waiting.insert(request, (outbound, reply));
         for step in steps {
             match step {
@@ -208,15 +215,24 @@ impl EffectPort {
         let Some((outbound, _)) = self.waiting.get(&request) else {
             return;
         };
+        let Some(destination) = self.destinations.of(outbound).cloned() else {
+            return;
+        };
         let mut outbound = outbound.clone();
         if let Some((seed, slot)) = self.turn.as_ref().and_then(|turn| turn.origin(request)) {
-            outbound = self.sender.destination().stamped(outbound, seed, slot);
+            outbound = destination.stamped(outbound, seed, slot);
         }
         let sender = self.sender.clone();
-        let _exchange = self
-            .exchanges
-            .spawn(async move { Event::Finished(request, sender.send(outbound).await) });
+        let _exchange = self.exchanges.spawn(async move {
+            Event::Finished(request, sender.send(&destination, outbound).await)
+        });
     }
+}
+
+/// The answer to a request for a host that the port does not serve.
+const fn misdirected() -> RecordedOutcome {
+    let status = StatusCode::MISDIRECTED_REQUEST.as_u16();
+    RecordedOutcome::Response(RecordedResponse::new(status, Vec::new(), Vec::new()))
 }
 
 /// Answers the container, if it still waits.

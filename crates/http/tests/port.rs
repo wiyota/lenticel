@@ -9,7 +9,7 @@ use lenticel_core::{
     AmbiguousPolicy, InputPos, MemoryPlot, OpenedTurn, PlotStore as _, RecordedResponse,
     TurnTrigger,
 };
-use lenticel_http::{Destination, EffectPort, NonceField, TurnEffects};
+use lenticel_http::{Destination, Destinations, EffectPort, NonceField, TurnEffects};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -101,9 +101,10 @@ impl Bench {
             .expect("header")
             .with_answer("/gateway", gateway)
             .with_nonce(NonceField::new("/messages", "nonce").switched_on_by("enforce"));
+        let destinations = Destinations::new().with("discord", destination);
         Self {
             plot,
-            port: EffectPort::new(generation, listener, destination).expect("port"),
+            port: EffectPort::new(generation, listener, destinations).expect("port"),
             address,
             opened: opened.expect("open"),
         }
@@ -129,13 +130,22 @@ impl Bench {
         self.typed_request("POST", "/messages", kind, body).await
     }
 
+    async fn request_to(&mut self, host: &str, method: &str, path: &str) -> String {
+        let request = format!("{method} {path} HTTP/1.1\r\nhost: {host}\r\n\r\n");
+        self.exchange(&request).await
+    }
+
     async fn typed_request(&mut self, method: &str, path: &str, kind: &str, body: &str) -> String {
-        let address = self.address.clone();
         let length = body.len();
         let request = format!(
             "{method} {path} HTTP/1.1\r\nhost: discord\r\nauthorization: Bot placeholder\r\n\
              x-kept: yes\r\ncontent-type: {kind}\r\ncontent-length: {length}\r\n\r\n{body}"
         );
+        self.exchange(&request).await
+    }
+
+    async fn exchange(&mut self, request: &str) -> String {
+        let address = self.address.clone();
         let container = async {
             let mut stream = TcpStream::connect(address).await.expect("connect");
             let sent = stream.write_all(request.as_bytes()).await;
@@ -184,6 +194,19 @@ async fn a_rerun_is_answered_without_the_service() {
     assert!(new.ends_with("answer 2"), "a new request: {new}");
     assert_eq!(service.received().len(), 2, "nothing was repeated");
     assert_eq!(second.port.end().expect("complete").len(), 2, "consumed");
+}
+
+#[tokio::test]
+async fn a_host_without_a_destination_is_refused() {
+    let service = Service::start().await;
+    let mut bench = Bench::start(MemoryPlot::new(), &service.url).await;
+    bench.begin();
+    let refusal = bench.request_to("other", "GET", "/me").await;
+    assert!(refusal.starts_with("HTTP/1.1 421 "), "{refusal}");
+    let answer = bench.request_to("Discord:443", "GET", "/me").await;
+    assert!(answer.ends_with("answer 1"), "{answer}");
+    assert_eq!(service.received().len(), 1, "only the known host");
+    assert_eq!(bench.port.end().expect("complete").len(), 1, "one effect");
 }
 
 #[tokio::test]

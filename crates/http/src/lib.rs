@@ -12,5 +12,5 @@ mod port;
 
 pub use body::NonceField;
 pub use effects::{EffectError, RequestId, Step, TurnEffects};
-pub use exchange::{Destination, DestinationError};
+pub use exchange::{Destination, DestinationError, Destinations};
 pub use port::{EffectPort, PortEvent};
