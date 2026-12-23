@@ -1,0 +1,19 @@
+[package]
+name = "lenticel-conformance"
+description = "Random calls for tests of a PlotStore, which must answer them as MemoryPlot does."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[dependencies]
+lenticel-core.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
