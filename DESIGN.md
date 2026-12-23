@@ -351,7 +351,7 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
 | `crates/lease` | `lenticel-lease` | Worker ownership lease renewal, expiry detection, and fence-first takeover over `PlotStore`. |
 | `crates/runner` | `lenticel-runner` | Container supervisor (netns / OCI), socket wiring, one-turn-at-a-time coordinator, mandatory `SIGKILL` + fresh `claim()` (`g + 1`) on any `PlotError`. |
 | `crates/harness` | `lenticel-harness` | **Store implemented:** `lenticel-plotd` serves a `MemoryPlot` over a Unix socket and `RemotePlot` is its `PlotStore` client, so the Plot outlives killed runners. Planned: chaos runner executing Experiments 1–5. |
-| `hooks/node` | `@lenticel/node-preload` | Optional Node.js `--import` module tracking turn completion and background timer separation via `AsyncLocalStorage`. |
+| `hooks/node` | `@lenticel/node-preload` | **Implemented** (`--require`): redirects connections to named hosts whatever library opens them, and answers over a control socket when a turn is over. Optional Node.js `--import` module tracking turn completion and background timer separation via `AsyncLocalStorage`. |
 | `hooks/python` | `lenticel-python-preload` | Optional Python `sitecustomize` module tracking `asyncio` turns via `contextvars`. |
 
 ### 6.2 Ordered Implementation Milestones

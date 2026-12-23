@@ -99,3 +99,16 @@ async fn the_containers_connection_is_answered_without_discord() {
     drop(container);
     assert_eq!(guest.next().await, None, "gone");
 }
+
+#[tokio::test]
+async fn a_probe_comes_back_after_the_frames_before_it() {
+    let (mut container, mut guest) = connected().await;
+    guest.push("{}");
+    guest.probe(7);
+    guest.flush().await.expect("send");
+    assert_eq!(container.read().await, json!({}), "the frame comes first");
+    // The client library answers when it reads the ping.
+    let reading = tokio::spawn(async move { while container.0.next().await.is_some() {} });
+    assert_eq!(guest.next().await, Some(GuestEvent::Reached(7)), "answer");
+    reading.abort();
+}
