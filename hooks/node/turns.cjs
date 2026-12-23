@@ -3,6 +3,8 @@
 
 const { AsyncLocalStorage, createHook, executionAsyncId } = require('node:async_hooks');
 
+const { ofBackground, ofBackgroundMany } = require('./origin.cjs');
+
 // Work that ends by itself, by the hook that tells its end. Sockets, servers and
 // the like are left out: they stay open after the turn that happened to create them.
 const ENDS_WITH_CALLBACK = new Set([
@@ -108,6 +110,8 @@ class Turns {
   #asking = new WeakMap();
   /** Connections that bring events. */
   #sources = new WeakSet();
+  /** Connections for requests that go to Lenticel. */
+  #routed = new WeakSet();
   /** Work caused by events outside of a turn, such as the program's start, has no turn. */
   #current = null;
 
@@ -149,15 +153,22 @@ class Turns {
       turn?.answered(socket);
       return turn;
     };
-    Socket.prototype._writeGeneric = function lenticelWrite(...args) {
+    // Node.js writes again what was written before the connection was open.
+    const early = new WeakSet();
+    Socket.prototype._writeGeneric = function lenticelWrite(isMany, data, ...args) {
+      if (early.delete(this)) return write.call(this, isMany, data, ...args);
+      if (this.connecting) early.add(this);
       const turn = turns.#cause();
+      if (!turn && turns.#routed.has(this)) {
+        return write.call(this, isMany, isMany ? ofBackgroundMany(data) : ofBackground(data), ...args);
+      }
       // Standard output is a socket too, but one that never answers.
       if (turn && this.readable && this.server == null && !turns.#sources.has(this)) {
         answered(this);
         turns.#asking.set(this, turn);
         turn.asks(this);
       }
-      return write.apply(this, args);
+      return write.call(this, isMany, data, ...args);
     };
     Socket.prototype.push = function lenticelPush(...args) {
       const turn = answered(this);
@@ -169,6 +180,11 @@ class Turns {
       answered(this);
       return destroy.apply(this, args);
     };
+  }
+
+  /** `socket` carries requests to Lenticel, which has to know those that belong to no turn. */
+  route(socket) {
+    this.#routed.add(socket);
   }
 
   /** Everything that `socket` receives from now on belongs to the turn open at that moment. */

@@ -13,6 +13,6 @@ def install() -> None:
         redirect.install(events, routes)
     if address := os.environ.get("LENTICEL_CONTROL"):
         tracker = turns.Turns()
-        tracker.install(redirect.is_event_socket)
+        tracker.install()
         chance.install(tracker.chance)
         control.attach(address, tracker)

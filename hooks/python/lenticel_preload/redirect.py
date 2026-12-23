@@ -39,12 +39,18 @@ def parse(text: str) -> list[Route]:
 
 
 _event_sockets: "weakref.WeakSet[socket.socket]" = weakref.WeakSet()
+_routed_sockets: "weakref.WeakSet[socket.socket]" = weakref.WeakSet()
 
 
 def is_event_socket(sock: object) -> bool:
     """Whether `sock` is a connection that brings events."""
     # A transport may hold the socket in a wrapper.
     return getattr(sock, "_sock", sock) in _event_sockets
+
+
+def is_routed_socket(sock: object) -> bool:
+    """Whether `sock` is a connection for requests that goes to Lenticel."""
+    return getattr(sock, "_sock", sock) in _routed_sockets
 
 
 class _PlainObject:
@@ -147,8 +153,7 @@ def install(events: list[Route], routes: list[Route]) -> None:
             if ip is None:
                 return address
             route, is_events = stand_ins[ip]
-            if is_events:
-                _event_sockets.add(self)
+            (_event_sockets if is_events else _routed_sockets).add(self)
             return route.address
 
         def connect(self, address):

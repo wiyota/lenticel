@@ -187,6 +187,19 @@ async fn a_rerun_is_answered_without_the_service() {
 }
 
 #[tokio::test]
+async fn background_work_during_a_turn_is_not_journaled() {
+    let service = Service::start().await;
+    let mut bench = Bench::start(MemoryPlot::new(), &service.url).await;
+    bench.begin();
+    let kind = "text/plain\r\nlenticel-turn: none";
+    let answer = bench.typed_request("PUT", "/commands", kind, "[]").await;
+    assert!(answer.ends_with("answer 1"), "{answer}");
+    let received = service.received();
+    assert!(!received.concat().contains("lenticel"), "{received:?}");
+    assert!(bench.port.end().expect("complete").is_empty(), "no effects");
+}
+
+#[tokio::test]
 async fn requests_between_turns_are_not_journaled() {
     let service = Service::start().await;
     let mut bench = Bench::start(MemoryPlot::new(), &service.url).await;

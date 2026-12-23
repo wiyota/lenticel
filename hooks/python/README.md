@@ -12,7 +12,7 @@ LENTICEL_CONTROL="127.0.0.1:9102"
 
 Python loads `sitecustomize.py` from there when it starts. Needs CPython 3.11 to 3.13.
 
-The first two things it does are those of the [Node.js preload](../node/README.md), which also
+The first three things it does are those of the [Node.js preload](../node/README.md), which also
 describes the control protocol:
 
 - **Redirects connections.** The named hosts resolve to loopback addresses, and connections to those
@@ -21,6 +21,8 @@ describes the control protocol:
   belongs to the open turn: callbacks, and tasks until they end. A task that was there before, such
   as the one that reads the events, belongs to the turn until it waits again on the same line as
   before the event.
+- **Marks background requests** that no event caused with the header `lenticel-turn: none`. Requests
+  from other threads have no mark, because their cause is not known.
 - **Repeats random values.** If an event is handled again after a crash, `os.urandom`, `secrets`,
   `uuid.uuid4` and the functions of `random` give the turn the same values again. Requests that carry
   them, such as a message with a button, then match the recorded ones. Background work gets real

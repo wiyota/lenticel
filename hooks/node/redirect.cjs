@@ -32,14 +32,14 @@ function connectOptions(args) {
   return { options: { ...extra, port: list[0], host }, callback };
 }
 
-function redirect({ events, routes, onEventSocket }) {
+function redirect({ events, routes, onEventSocket, onRoutedSocket }) {
   const eventRoutes = parse(events);
   const otherRoutes = parse(routes);
   const find = ({ host, servername }) => {
     const asked = String(host ?? servername ?? '').toLowerCase();
     const event = eventRoutes.find((route) => route.matches(asked));
     const route = event ?? otherRoutes.find((other) => other.matches(asked));
-    return route && { address: route.address, isEvents: event !== undefined };
+    return route && { address: route.address, announce: event ? onEventSocket : onRoutedSocket };
   };
 
   const connect = net.Socket.prototype.connect;
@@ -47,7 +47,7 @@ function redirect({ events, routes, onEventSocket }) {
     const { options, callback } = connectOptions(args);
     const target = find(options);
     if (!target) return connect.apply(this, args);
-    if (target.isEvents) onEventSocket(this);
+    target.announce(this);
     return connect.call(this, { ...options, ...target.address, path: undefined }, callback);
   };
 
@@ -57,7 +57,7 @@ function redirect({ events, routes, onEventSocket }) {
     const target = find(options);
     if (!target) return secureConnect.apply(this, args);
     const socket = new net.Socket({ signal: options.signal });
-    if (target.isEvents) onEventSocket(socket);
+    target.announce(socket);
     // What clients look at to see that the connection is secure.
     Object.assign(socket, {
       encrypted: true,
