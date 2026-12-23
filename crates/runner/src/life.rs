@@ -1,0 +1,482 @@
+//! One run of the program, under one generation.
+
+use std::io;
+use std::time::Duration;
+
+use lenticel_core::{
+    CursorAdvance, Draft, InputPos, PlotError, PlotSnapshot, PlotStore, TurnCommit, TurnId,
+    TurnOrigin, TurnTrigger,
+};
+use lenticel_http::{DestinationError, EffectError, EffectPort, PortEvent};
+use lenticel_ws::discord::{
+    GuestConnection, GuestEvent, GuestListener, LinkError, Notice, Stopped as SessionStopped,
+};
+use tokio::net::TcpListener;
+use tokio::time::{Instant, sleep_until};
+
+use crate::control::{Control, Report};
+use crate::source::{Event, SessionChange, Source};
+use crate::worker::{DiscordWorker, Stopped};
+
+/// The host that the program's Gateway connections go to. Any would do: the hook redirects them.
+const GATEWAY: &str = "wss://gateway.discord.gg";
+/// Longest wait for a started program to identify and to connect its hook.
+const START: Duration = Duration::from_secs(60);
+
+/// Why the program was killed.
+#[derive(Debug)]
+pub(crate) enum Death {
+    /// Try again with a new generation.
+    Restart(String),
+    /// Trying again would not help.
+    Final(Stopped),
+}
+
+impl From<PlotError> for Death {
+    fn from(error: PlotError) -> Self {
+        if matches!(error, PlotError::StaleGeneration { .. }) {
+            Self::Final(Stopped::Superseded)
+        } else {
+            Self::Restart(error.to_string())
+        }
+    }
+}
+
+impl From<EffectError> for Death {
+    fn from(error: EffectError) -> Self {
+        match error {
+            EffectError::Plot(plot) => plot.into(),
+            EffectError::Ambiguous(slot) => Self::Final(Stopped::Ambiguous(slot)),
+            EffectError::StillSending(_)
+            | EffectError::Diverged(_)
+            | EffectError::UnknownRequest(_)
+            | _ => Self::Restart(error.to_string()),
+        }
+    }
+}
+
+impl From<io::Error> for Death {
+    fn from(error: io::Error) -> Self {
+        Self::Restart(error.to_string())
+    }
+}
+
+impl From<LinkError> for Death {
+    fn from(error: LinkError) -> Self {
+        Self::Final(error.into())
+    }
+}
+
+impl From<DestinationError> for Death {
+    fn from(error: DestinationError) -> Self {
+        Self::Final(error.into())
+    }
+}
+
+/// The program's Gateway connection.
+#[derive(Debug)]
+enum Gateway {
+    Absent,
+    /// Connected; `Waiting` for a session to start from once it identified.
+    Greeted(GuestConnection),
+    Waiting(GuestConnection),
+    /// It got `READY` and takes events.
+    Live(GuestConnection),
+}
+
+impl Gateway {
+    const fn connection(&mut self) -> Option<&mut GuestConnection> {
+        match self {
+            Self::Absent => None,
+            Self::Greeted(connection) | Self::Waiting(connection) | Self::Live(connection) => {
+                Some(connection)
+            }
+        }
+    }
+}
+
+/// The turn that is open.
+#[derive(Debug)]
+struct Running {
+    turn: TurnId,
+    event: Event,
+    /// The program is idle, but the runner still sends one of its requests.
+    is_waiting_for_requests: Draining,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Draining {
+    No,
+    Yes,
+}
+
+/// The connections of one run.
+#[derive(Debug)]
+struct Ports {
+    listener: GuestListener,
+    gateway: Gateway,
+    effects: EffectPort,
+    control: Control,
+}
+
+/// What a run waits for.
+enum Input {
+    Gone,
+    Overdue,
+    Connected(Box<GuestConnection>),
+    Guest(Option<GuestEvent>),
+    Request(Option<PortEvent>),
+    Report(Report),
+    Notice(Result<Notice, Option<SessionStopped>>),
+}
+
+/// One run of the program.
+#[derive(Debug)]
+pub(crate) struct Life<'a> {
+    worker: &'a DiscordWorker,
+    snapshot: PlotSnapshot,
+    position: InputPos,
+    running: Option<Running>,
+    /// When the program is killed for being silent, if it owes something.
+    deadline: Option<Instant>,
+}
+
+impl<'a> Life<'a> {
+    pub(crate) fn new(worker: &'a DiscordWorker, snapshot: PlotSnapshot) -> Self {
+        Self {
+            worker,
+            position: snapshot.input_pos(),
+            snapshot,
+            running: None,
+            deadline: after(START),
+        }
+    }
+
+    /// Runs the program until it has to die, and returns the position it reached.
+    pub(crate) async fn run(
+        mut self,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> (InputPos, Death) {
+        let death = match self.live(store, source).await {
+            Ok(never) => match never {},
+            Err(death) => death,
+        };
+        (self.position, death)
+    }
+
+    async fn live(
+        &mut self,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> Result<std::convert::Infallible, Death> {
+        let gateway = TcpListener::bind("127.0.0.1:0").await?;
+        let effects = TcpListener::bind("127.0.0.1:0").await?;
+        let control = Control::listen().await?;
+        let mut guest = self.worker.start(vec![
+            (
+                "LENTICEL_EVENTS",
+                format!("*.discord.gg={}", gateway.local_addr()?),
+            ),
+            (
+                "LENTICEL_ROUTES",
+                format!("discord.com={}", effects.local_addr()?),
+            ),
+            ("LENTICEL_CONTROL", control.address().to_string()),
+        ])?;
+        let mut ports = Ports {
+            listener: GuestListener::new(gateway, GATEWAY),
+            gateway: Gateway::Absent,
+            effects: EffectPort::new(
+                self.snapshot.generation(),
+                effects,
+                self.worker.destination(GATEWAY)?,
+            )?,
+            control,
+        };
+        let death = self.serve(&mut ports, &mut guest, store, source).await;
+        guest.kill().await;
+        if matches!(death, Err(Death::Restart(_))) {
+            ports.effects.settle(store).await?;
+        }
+        death
+    }
+
+    async fn serve(
+        &mut self,
+        ports: &mut Ports,
+        guest: &mut crate::guest::Guest,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> Result<std::convert::Infallible, Death> {
+        loop {
+            self.open_turn(ports, store, source).await?;
+            let may_read_notices = self.running.is_none() && source.next().is_none();
+            let input = tokio::select! {
+                () = guest.ended() => Input::Gone,
+                () = overdue(self.deadline) => Input::Overdue,
+                connected = ports.listener.accept() => Input::Connected(Box::new(connected?)),
+                event = guest_event(&mut ports.gateway) => Input::Guest(event),
+                request = ports.effects.next() => Input::Request(request),
+                report = ports.control.next() => Input::Report(report?),
+                notice = source.notice(), if may_read_notices => Input::Notice(notice),
+            };
+            self.react(input, ports, store, source).await?;
+        }
+    }
+
+    async fn react(
+        &mut self,
+        input: Input,
+        ports: &mut Ports,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> Result<(), Death> {
+        match input {
+            Input::Gone => Err(restart("the program ended")),
+            Input::Overdue => Err(restart("the program did not answer in time")),
+            Input::Connected(connection) => {
+                self.lost_connection()?;
+                ports.gateway = Gateway::Greeted(*connection);
+                self.deadline = after(START);
+                Ok(())
+            }
+            Input::Guest(None) => {
+                self.lost_connection()?;
+                ports.gateway = Gateway::Absent;
+                self.deadline = after(START);
+                Ok(())
+            }
+            Input::Guest(Some(event)) => self.guest(event, ports, source).await,
+            Input::Request(None) => Err(restart("the effect port stopped")),
+            Input::Request(Some(request)) => {
+                ports.effects.handle(store, request)?;
+                self.extend_turn();
+                self.wait_again(ports).await
+            }
+            Input::Report(report) => self.report(report, ports, store, source),
+            Input::Notice(Ok(notice)) => self.notice(notice, ports, store, source).await,
+            Input::Notice(Err(stopped)) => Err(Death::Final(stopped.into())),
+        }
+    }
+
+    /// The program may reconnect between turns, but an open turn cannot be finished then.
+    fn lost_connection(&self) -> Result<(), Death> {
+        match &self.running {
+            Some(_) => Err(restart("the program lost its connection during a turn")),
+            None => Ok(()),
+        }
+    }
+
+    async fn guest(
+        &mut self,
+        event: GuestEvent,
+        ports: &mut Ports,
+        source: &mut Source,
+    ) -> Result<(), Death> {
+        if let GuestEvent::Reached(turn) = event {
+            return Ok(ports.control.wait(turn).await?);
+        }
+        match event {
+            GuestEvent::Identified(identify) => {
+                source.connect(&identify, &self.snapshot)?;
+                ports.gateway = match std::mem::replace(&mut ports.gateway, Gateway::Absent) {
+                    Gateway::Greeted(connection)
+                    | Gateway::Waiting(connection)
+                    | Gateway::Live(connection) => Gateway::Waiting(connection),
+                    Gateway::Absent => Gateway::Absent,
+                };
+                self.start_session(ports, source)
+            }
+            GuestEvent::Forward(frame) => {
+                source.command(frame);
+                Ok(())
+            }
+            GuestEvent::Reached(_) | _ => Ok(()),
+        }
+    }
+
+    /// Gives a program that identified its session, once there is one.
+    fn start_session(&mut self, ports: &mut Ports, source: &Source) -> Result<(), Death> {
+        let Some(saved) = source.saved() else {
+            // Discord may take long to accept the bot; that is not the program's fault.
+            self.deadline = None;
+            return Ok(());
+        };
+        ports.gateway = match std::mem::replace(&mut ports.gateway, Gateway::Absent) {
+            Gateway::Waiting(mut connection) => {
+                connection.start(saved)?;
+                self.deadline = (!ports.control.is_connected())
+                    .then(|| after(START))
+                    .flatten();
+                Gateway::Live(connection)
+            }
+            other @ (Gateway::Absent | Gateway::Greeted(_) | Gateway::Live(_)) => other,
+        };
+        Ok(())
+    }
+
+    async fn notice(
+        &mut self,
+        notice: Notice,
+        ports: &mut Ports,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> Result<(), Death> {
+        match notice {
+            Notice::Save(bootstrap) => {
+                store.save_session_bootstrap(self.snapshot.generation(), &bootstrap)?;
+                let change = source.saved_as(bootstrap);
+                if let (SessionChange::New, Gateway::Live(connection)) =
+                    (change, &mut ports.gateway)
+                {
+                    connection.reset()?;
+                    connection.flush().await.map_err(gone)?;
+                    self.deadline = after(START);
+                    return Ok(());
+                }
+                self.start_session(ports, source)
+            }
+            Notice::Show(frame) => {
+                if let Gateway::Live(connection) = &mut ports.gateway {
+                    connection.push(frame);
+                }
+                Ok(())
+            }
+            Notice::Deliver { cursor, text } => {
+                source.queue(Event::new(cursor, text));
+                Ok(())
+            }
+            Notice::CaughtUp | _ => Ok(()),
+        }
+    }
+
+    /// Opens a turn for the next event if the program is ready for it.
+    async fn open_turn(
+        &mut self,
+        ports: &mut Ports,
+        store: &mut impl PlotStore,
+        source: &Source,
+    ) -> Result<(), Death> {
+        let is_ready = matches!(ports.gateway, Gateway::Live(_)) && ports.control.is_connected();
+        let (None, true, Some(event)) = (&self.running, is_ready, source.next()) else {
+            return Ok(());
+        };
+        let generation = self.snapshot.generation();
+        let trigger = TurnTrigger::Upstream(event.cursor().clone());
+        let opened = store.open_turn(generation, self.position, trigger)?;
+        let turn = opened.turn();
+        let effects = self
+            .worker
+            .effects(generation, &opened)
+            .ok_or(Death::Final(Stopped::Quarantined(turn)))?;
+        ports.effects.begin(effects);
+        ports.control.begin(turn).await?;
+        self.running = Some(Running {
+            turn,
+            event: event.clone(),
+            is_waiting_for_requests: Draining::No,
+        });
+        self.extend_turn();
+        Ok(())
+    }
+
+    fn extend_turn(&mut self) {
+        if self.running.is_some() {
+            self.deadline = after(self.worker.longest_silence());
+        }
+    }
+
+    fn report(
+        &mut self,
+        report: Report,
+        ports: &mut Ports,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> Result<(), Death> {
+        let Some(running) = &mut self.running else {
+            if ports.control.is_connected() && matches!(ports.gateway, Gateway::Live(_)) {
+                self.deadline = None;
+            }
+            return Ok(());
+        };
+        match report {
+            Report::Begun(turn) if turn == running.turn.get() => {
+                if let Some(connection) = ports.gateway.connection() {
+                    connection.push(running.event.text());
+                    connection.probe(turn);
+                }
+                Ok(())
+            }
+            Report::Idle(turn) if turn == running.turn.get() => {
+                if ports.effects.is_sending() {
+                    running.is_waiting_for_requests = Draining::Yes;
+                    return Ok(());
+                }
+                self.commit(ports, store, source)
+            }
+            Report::Connected | Report::Begun(_) | Report::Idle(_) => Ok(()),
+        }
+    }
+
+    /// Asks the program again once its last request has an answer to work on.
+    async fn wait_again(&mut self, ports: &mut Ports) -> Result<(), Death> {
+        if let Some(running) = &mut self.running
+            && running.is_waiting_for_requests == Draining::Yes
+            && !ports.effects.is_sending()
+        {
+            running.is_waiting_for_requests = Draining::No;
+            ports.control.wait(running.turn.get()).await?;
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        ports: &mut Ports,
+        store: &mut impl PlotStore,
+        source: &mut Source,
+    ) -> Result<(), Death> {
+        let Some(running) = self.running.take() else {
+            return Ok(());
+        };
+        let consumed = ports.effects.end()?;
+        let next = InputPos::new(running.turn.get());
+        let step = CursorAdvance::try_new(self.position, next)?;
+        let origin = TurnOrigin::Upstream(running.event.cursor());
+        let draft = Draft::new();
+        let generation = self.snapshot.generation();
+        let commit = TurnCommit::new(generation, running.turn, step, origin, &draft);
+        store.commit_turn(&commit.with_consumed(&consumed))?;
+        self.position = next;
+        self.deadline = None;
+        source.committed();
+        Ok(())
+    }
+}
+
+fn restart(reason: &str) -> Death {
+    Death::Restart(reason.to_owned())
+}
+
+fn gone(error: impl std::fmt::Display) -> Death {
+    Death::Restart(format!("the program's connection broke: {error}"))
+}
+
+fn after(wait: Duration) -> Option<Instant> {
+    Instant::now().checked_add(wait)
+}
+
+async fn overdue(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn guest_event(gateway: &mut Gateway) -> Option<GuestEvent> {
+    match gateway.connection() {
+        Some(connection) => connection.next().await,
+        None => std::future::pending().await,
+    }
+}

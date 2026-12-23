@@ -143,6 +143,12 @@ impl TurnEffects {
         Ok(())
     }
 
+    /// Whether a request has no outcome yet.
+    #[must_use]
+    pub fn is_sending(&self) -> bool {
+        !self.sending.is_empty()
+    }
+
     /// The container finished the turn: returns what [`lenticel_core::TurnCommit::with_consumed`] takes.
     ///
     /// # Errors

@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use lenticel_core::SessionBootstrap;
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -16,6 +17,7 @@ use tokio_tungstenite::{WebSocketStream, accept_async};
 
 use super::LinkError;
 use super::frame::{GuestFrame, ToGuest, parse, write};
+use super::session::saved_frames;
 
 /// Heartbeat interval announced to the container, close to Discord's own.
 const HEARTBEAT_MS: u64 = 41_250;
@@ -121,23 +123,19 @@ impl GuestConnection {
         }
     }
 
-    /// Opens the container's session with the frames of [`Link::bootstrap_frames`].
+    /// Opens the container's session with the frames of `saved`.
     ///
     /// `READY` names Discord's address for resuming. The container gets the
     /// local one instead, or it would reconnect past Lenticel.
     ///
     /// # Errors
     ///
-    /// Returns [`LinkError::Malformed`] if `READY` cannot be read and
-    /// [`LinkError::NoSession`] if there is none.
+    /// Returns [`LinkError::Malformed`] if `saved` is not one that [`Link::bootstrap`] wrote.
     ///
-    /// [`Link::bootstrap_frames`]: super::Link::bootstrap_frames
-    pub fn start<'a>(
-        &mut self,
-        bootstrap: impl IntoIterator<Item = &'a str>,
-    ) -> Result<(), LinkError> {
-        let mut frames = bootstrap.into_iter();
-        let mut ready: Value = parse(frames.next().ok_or(LinkError::NoSession)?)?;
+    /// [`Link::bootstrap`]: super::Link::bootstrap
+    pub fn start(&mut self, saved: &SessionBootstrap) -> Result<(), LinkError> {
+        let mut frames = saved_frames(saved.bootstrap_frame_bundle())?.into_iter();
+        let mut ready: Value = parse(&frames.next().unwrap_or_default())?;
         let address = ready
             .pointer_mut("/d/resume_gateway_url")
             .ok_or_else(|| LinkError::Malformed("READY without resume_gateway_url".to_owned()))?;
