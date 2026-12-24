@@ -46,9 +46,10 @@ cargo test --workspace      # needs LENTICEL_TEST_POSTGRES=postgres://user:passw
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 (cd hooks/node && node --test)
 (cd hooks/python && python3 -m unittest discover -s tests)
-quint typecheck specs/lenticel.qnt
+quint typecheck specs/lenticel.qnt && quint typecheck specs/redelivery.qnt
 quint test --backend typescript specs/lenticel_test.qnt
 quint run --backend typescript --max-samples 2000 --max-steps 30 --invariant safety specs/lenticel.qnt
+quint run --backend typescript --max-samples 2000 --max-steps 40 --invariant safety specs/redelivery.qnt
 ```
 
 - Lints are not silenced with `allow`. Where an exception is justified, use

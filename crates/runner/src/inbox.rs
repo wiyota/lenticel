@@ -48,93 +48,45 @@ pub(crate) enum Room {
 
 /// The kept events of one run, in the order of their arrival.
 #[derive(Debug)]
-pub(crate) struct Inbox {
-    waiting: VecDeque<Event>,
-    /// Where the latest event was kept.
-    last: Option<UpstreamCursor>,
-}
+pub(crate) struct Inbox(VecDeque<Event>);
 
 impl Inbox {
     pub(crate) fn new(snapshot: &PlotSnapshot) -> Result<Self, Stopped> {
-        Ok(Self {
-            waiting: snapshot
-                .inbox()
-                .iter()
-                .map(Event::try_from)
-                .collect::<Result<_, _>>()?,
-            last: place_of(snapshot),
-        })
+        let waiting = snapshot.inbox().iter().map(Event::try_from);
+        Ok(Self(waiting.collect::<Result<_, _>>()?))
     }
 
     pub(crate) fn room(&self) -> Room {
-        if self.waiting.len() < LIMIT {
+        if self.0.len() < LIMIT {
             Room::Left
         } else {
             Room::Full
         }
     }
 
-    /// The Plot has `event`. It is not new if an earlier call wrote it but failed to say so.
+    /// The Plot has `event` now, and did not have it before.
     pub(crate) fn add(&mut self, event: Event) {
-        if self.last.as_ref() == Some(event.cursor()) {
-            return;
-        }
-        self.last = Some(event.cursor().clone());
-        self.waiting.push_back(event);
+        self.0.push_back(event);
     }
 
     pub(crate) fn next(&self) -> Option<&Event> {
-        self.waiting.front()
+        self.0.front()
     }
 
     /// The turn of the next event ended.
     pub(crate) fn finished(&mut self) {
-        let _finished = self.waiting.pop_front();
+        let _finished = self.0.pop_front();
     }
-}
-
-/// Up to where the Plot has what the service sent.
-pub(crate) fn place_of(snapshot: &PlotSnapshot) -> Option<UpstreamCursor> {
-    snapshot
-        .effective_resume_point()
-        .map(|point| UpstreamCursor::new(point.session_epoch(), point.cursor().to_vec()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lenticel_core::{Arrival, MemoryPlot, PlotStore as _, SessionBootstrap};
-
-    fn received(seq: u16) -> ReceivedEvent {
-        let cursor = UpstreamCursor::new(1, seq.to_be_bytes().to_vec());
-        ReceivedEvent::new(cursor, format!("event {seq}").into_bytes())
-    }
+    use lenticel_core::{MemoryPlot, PlotStore as _};
 
     fn event(seq: u16) -> Event {
-        Event::try_from(&received(seq)).expect("text")
-    }
-
-    fn waiting(inbox: &Inbox) -> Vec<&str> {
-        inbox.waiting.iter().map(Event::text).collect()
-    }
-
-    #[test]
-    fn an_event_that_the_plot_already_had_is_added_once() {
-        let mut plot = MemoryPlot::new();
-        let writer = plot.claim().expect("claim").generation();
-        let start = SessionBootstrap::new(1, vec![], vec![0], vec![]);
-        plot.save_session_bootstrap(writer, &start).expect("saved");
-        for seq in [2, 3] {
-            plot.receive(writer, &Arrival::Event(received(seq)))
-                .expect("received");
-        }
-        let mut inbox = Inbox::new(&plot.claim().expect("claim")).expect("texts");
-        inbox.add(event(3));
-        assert_eq!(waiting(&inbox), ["event 2", "event 3"]);
-        inbox.add(event(4));
-        inbox.finished();
-        assert_eq!(waiting(&inbox), ["event 3", "event 4"]);
-        assert_eq!(inbox.next(), Some(&event(3)));
+        let cursor = UpstreamCursor::new(1, seq.to_be_bytes().to_vec());
+        Event::try_from(&ReceivedEvent::new(cursor, b"event".to_vec())).expect("text")
     }
 
     #[test]
@@ -148,5 +100,6 @@ mod tests {
         assert_eq!(inbox.room(), Room::Full);
         inbox.finished();
         assert_eq!(inbox.room(), Room::Left);
+        assert_eq!(inbox.next(), Some(&event(2)));
     }
 }

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::error::Error as _;
 
 use lenticel_core::{
-    Arrival, EffectRecord, EffectSlot, Generation, InputPos, OpenTurn, PlotError, PlotSnapshot,
-    PlotState, ReceivedEvent, SessionBootstrap, UpstreamCursor,
+    Arrival, EffectRecord, EffectSlot, Generation, Identity, InputPos, KnownEvent, OpenTurn,
+    PlotError, PlotSnapshot, PlotState, ReceivedEvent, SessionBootstrap, UpstreamCursor,
 };
 use postgres::error::SqlState;
 use postgres::{Client, Config, Row, Statement};
@@ -23,9 +23,11 @@ const FORMAT: i32 = 1;
 const DURABLE: &str = "SELECT set_config('synchronous_commit', 'on', false)
     WHERE current_setting('synchronous_commit') = 'off'";
 
-const TABLES_EXIST: &str = "SELECT to_regclass('lenticel.inbox') IS NOT NULL";
+const TABLES_EXIST: &str = "SELECT to_regclass('lenticel.known') IS NOT NULL";
 
 /// `inbox` has a row for each arrival: one without `event` only moves the resume cursor.
+///
+/// `known` has the events that upstream may send again though the Plot has them.
 ///
 /// `slot` holds a request's URI, which can be too long for an index, hence `digest`.
 ///
@@ -58,6 +60,12 @@ const CREATE_TABLES: &str = "
         cursor bytea NOT NULL,
         event bytea,
         PRIMARY KEY (plot, place)
+    );
+    CREATE TABLE IF NOT EXISTS lenticel.known (
+        plot text NOT NULL REFERENCES lenticel.plots (name) ON DELETE CASCADE,
+        digest bytea NOT NULL,
+        until_ms bigint NOT NULL,
+        PRIMARY KEY (plot, digest)
     );";
 
 const CLAIM: &str = "
@@ -69,6 +77,9 @@ const CLAIM: &str = "
 const JOURNAL: &str = "SELECT slot, record FROM lenticel.effects WHERE plot = $1";
 
 const INBOX: &str = "SELECT cursor, event FROM lenticel.inbox WHERE plot = $1 ORDER BY place";
+
+const KNOWN: &str = "
+    SELECT digest, until_ms FROM lenticel.known WHERE plot = $1 ORDER BY until_ms, digest";
 
 const CURRENT: &str = "SELECT generation FROM lenticel.plots WHERE name = $1";
 
@@ -92,9 +103,19 @@ const STORE_EFFECT: &str = "
 /// It leaves the row of the Plot alone, which the program's transaction may change next: at the
 /// isolation level `REPEATABLE READ` that would fail after an update by this session.
 const STORE_ARRIVAL: &str = "
+    WITH fenced AS (
+        SELECT name FROM lenticel.plots WHERE name = $1 AND generation = $2 FOR SHARE
+    ), forgotten AS (
+        DELETE FROM lenticel.known USING fenced
+        WHERE plot = fenced.name AND digest = ANY($5::bytea[])
+    ), named AS (
+        INSERT INTO lenticel.known (plot, digest, until_ms)
+        SELECT name, $6, $7 FROM fenced WHERE $6::bytea IS NOT NULL
+        ON CONFLICT (plot, digest) DO UPDATE SET until_ms = excluded.until_ms
+    )
     INSERT INTO lenticel.inbox (plot, place, cursor, event)
     SELECT name, (SELECT COALESCE(max(place), 0) + 1 FROM lenticel.inbox WHERE plot = $1), $3, $4
-    FROM lenticel.plots WHERE name = $1 AND generation = $2 FOR SHARE";
+    FROM fenced";
 
 /// What a change of the [`PlotState`] leaves to write.
 #[derive(Debug)]
@@ -110,6 +131,9 @@ pub(crate) enum Change {
     Arrival {
         cursor: Vec<u8>,
         event: Option<Vec<u8>>,
+        forgotten: Vec<Vec<u8>>,
+        /// What to recognize the event by, and until when.
+        known: Option<(Vec<u8>, i64)>,
     },
 }
 
@@ -129,14 +153,18 @@ impl Change {
         Ok(Self::Moved(to.finishing(finished)))
     }
 
-    pub(crate) fn arrival(arrival: &Arrival) -> Result<Self, PlotError> {
-        let event = match arrival {
-            Arrival::Event(event) => Some(event.payload().to_vec()),
-            Arrival::Passed(_) | _ => None,
-        };
+    pub(crate) fn arrival(arrival: &Arrival, forgotten: &[KnownEvent]) -> Result<Self, PlotError> {
+        let known = arrival.identity().map(Identity::known);
         Ok(Self::Arrival {
             cursor: encode(arrival.cursor())?,
-            event,
+            event: arrival.event().map(|event| event.payload().to_vec()),
+            forgotten: forgotten
+                .iter()
+                .map(|event| event.digest().to_vec())
+                .collect(),
+            known: known
+                .map(|event| Ok((event.digest().to_vec(), stored(event.until_ms())?)))
+                .transpose()?,
         })
     }
 
@@ -228,10 +256,29 @@ impl Session {
                 &self.store_effect,
                 &[&self.plot.name(), &owner, slot, record],
             ),
-            Change::Arrival { cursor, event } => self.client.execute(
-                &self.store_arrival,
-                &[&self.plot.name(), &owner, cursor, event],
-            ),
+            Change::Arrival {
+                cursor,
+                event,
+                forgotten,
+                known,
+            } => {
+                let (digest, until) = known
+                    .as_ref()
+                    .map(|(digest, until)| (digest, until))
+                    .unzip();
+                self.client.execute(
+                    &self.store_arrival,
+                    &[
+                        &self.plot.name(),
+                        &owner,
+                        cursor,
+                        event,
+                        forgotten,
+                        &digest,
+                        &until,
+                    ],
+                )
+            }
         }
         .map_err(|error| failed(&error))?;
         if written == 0 {
@@ -312,6 +359,12 @@ fn take_over(
         }
         upstream_cursor = Some(cursor);
     }
+    let known = work
+        .query(KNOWN, &[&name])
+        .map_err(database)?
+        .iter()
+        .map(known_event)
+        .collect::<Result<_, _>>()?;
     let input_pos = u64::try_from(column::<i64>(&plot, "input_pos")?)
         .map_err(|error| PlotError::Backend(error.to_string()))?;
     let snapshot = PlotSnapshot::new(
@@ -320,10 +373,20 @@ fn take_over(
         decode_null::<OpenTurn>(&plot, "open_turn")?,
     )
     .with_session_state(decode_null(&plot, "session_bootstrap")?, upstream_cursor)
-    .with_inbox(inbox);
+    .with_inbox(inbox)
+    .with_known(known);
     work.commit().map_err(database)?;
     let _ended = client.query(END_FORMER, &[&name]).map_err(database)?;
     Ok((snapshot, effects))
+}
+
+fn known_event(row: &Row) -> Result<KnownEvent, PlotError> {
+    let digest = column::<&[u8]>(row, "digest")?
+        .try_into()
+        .map_err(|error| PlotError::Backend(format!("digest: {error}")))?;
+    let until = u64::try_from(column::<i64>(row, "until_ms")?)
+        .map_err(|error| PlotError::Backend(error.to_string()))?;
+    Ok(KnownEvent::new(digest, until))
 }
 
 fn generation_of(raw: i64) -> Result<Generation, PlotError> {

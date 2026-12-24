@@ -12,8 +12,8 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use lenticel_core::{
     AmbiguousPolicy, Arrival, CursorAdvance, EffectSlot, FencedCommand, FencedReply, Generation,
     Held, Holder, InputPos, IntentOutcome, Lease, LeaseError, MemoryLease, MemoryPlot, OpenedTurn,
-    PlotError, PlotSnapshot, PlotStore, RecordedOutcome, SessionBootstrap, TurnCommit, TurnId,
-    TurnOrigin, TurnTrigger, UpstreamCursor,
+    PlotError, PlotSnapshot, PlotStore, Reception, RecordedOutcome, SessionBootstrap, TurnCommit,
+    TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use lenticel_runner::{FailedEvent, Hooks, Program, Stopped, Worker, keep, run};
 use rustix::process::{Pid, test_kill_process};
@@ -421,7 +421,11 @@ impl PlotStore for Shared {
     ) -> Result<(), PlotError> {
         self.plot().save_session_bootstrap(generation, bootstrap)
     }
-    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError> {
+    fn receive(
+        &mut self,
+        generation: Generation,
+        arrival: &Arrival,
+    ) -> Result<Reception, PlotError> {
         self.plot().receive(generation, arrival)
     }
     fn advance_level0_cursor(

@@ -170,7 +170,7 @@ fn events_that_arrive_do_not_disturb_the_transaction_of_a_turn() {
         Arrival::Event(ReceivedEvent::new(cursor, vec![at]))
     };
     let mut program = bench.connect();
-    bench
+    let _new = bench
         .plot
         .receive(bench.generation, &event(1))
         .expect("receive");
@@ -182,7 +182,7 @@ fn events_that_arrive_do_not_disturb_the_transaction_of_a_turn() {
             INSERT INTO notes VALUES (1, 'a')",
         )
         .expect("a snapshot from before the next event");
-    bench
+    let _also_new = bench
         .plot
         .receive(bench.generation, &event(2))
         .expect("receive during the turn");

@@ -98,10 +98,14 @@ jobs:
       - name: Install quint
         run: npm install --global @informalsystems/quint@0.35.0
       - name: Typecheck
-        run: quint typecheck specs/lenticel.qnt
+        run: |
+          quint typecheck specs/lenticel.qnt
+          quint typecheck specs/redelivery.qnt
       - name: Scenarios
         run: quint test --backend typescript specs/lenticel_test.qnt
       - name: Random traces
         env:
           SAMPLES: ${{ github.event_name == 'pull_request' && 500 || 2000 }}
-        run: quint run --backend typescript --max-samples "$SAMPLES" --max-steps 30 --invariant safety specs/lenticel.qnt
+        run: |
+          quint run --backend typescript --max-samples "$SAMPLES" --max-steps 30 --invariant safety specs/lenticel.qnt
+          quint run --backend typescript --max-samples "$SAMPLES" --max-steps 40 --invariant safety specs/redelivery.qnt

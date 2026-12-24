@@ -5,7 +5,6 @@ use lenticel_ws::discord::{Identity, Link, LinkError, Notice, Stopped as Ended, 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::inbox::place_of;
 use crate::line::Write;
 use crate::worker::Stopped;
 
@@ -188,6 +187,13 @@ impl DiscordSource {
     }
 }
 
+/// Up to where the Plot has the session.
+fn place_of(snapshot: &PlotSnapshot) -> Option<UpstreamCursor> {
+    snapshot
+        .effective_resume_point()
+        .map(|point| UpstreamCursor::new(point.session_epoch(), point.cursor().to_vec()))
+}
+
 /// Where the session of `bootstrap` starts.
 fn start_of(bootstrap: &SessionBootstrap) -> UpstreamCursor {
     let cursor = bootstrap.initial_cursor().to_vec();
@@ -204,7 +210,7 @@ pub(crate) enum SessionChange {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lenticel_core::{MemoryPlot, PlotStore as _};
+    use lenticel_core::{Generation, MemoryPlot, PlotStore as _, Reception};
 
     fn cursor(seq: u8) -> UpstreamCursor {
         UpstreamCursor::new(1, vec![seq])
@@ -244,6 +250,11 @@ mod tests {
         }
     }
 
+    fn keep(plot: &mut MemoryPlot, writer: Generation, arrival: &Arrival) {
+        let reception = plot.receive(writer, arrival).expect("received");
+        assert_eq!(reception, Reception::New);
+    }
+
     /// The source and the Plot after the session `a` started and event 2 was kept.
     async fn begun(more: Vec<Notice>) -> (DiscordSource, mpsc::Sender<Notice>, MemoryPlot) {
         let mut plot = MemoryPlot::new();
@@ -257,8 +268,7 @@ mod tests {
         assert_eq!(source.saved_as(bootstrap("a")), SessionChange::New);
         source.settled();
         let _delivered = source.notice().await.expect("event");
-        plot.receive(snapshot.generation(), &arrival(2))
-            .expect("received");
+        keep(&mut plot, snapshot.generation(), &arrival(2));
         source.kept(cursor(2));
         source.settled();
         (source, sender, plot)
@@ -284,7 +294,7 @@ mod tests {
         let (mut source, _sender, mut plot) = begun(vec![deliver(3)]).await;
         assert_eq!(source.notice().await, Ok(deliver(3)));
         let writer = plot.claim().expect("claim").generation();
-        plot.receive(writer, &arrival(3)).expect("received");
+        keep(&mut plot, writer, &arrival(3));
         source.load(&plot.claim().expect("claim"));
         assert_eq!(source.notice().await, Ok(deliver(3)), "told again");
     }
@@ -295,7 +305,7 @@ mod tests {
         assert_eq!(source.notice().await, Ok(deliver(3)));
         let other = plot.claim().expect("claim").generation();
         for seq in 3..6 {
-            plot.receive(other, &arrival(seq)).expect("received");
+            keep(&mut plot, other, &arrival(seq));
         }
         source.load(&plot.claim().expect("claim"));
         assert!(source.session.is_none(), "connects anew");

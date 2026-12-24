@@ -199,13 +199,18 @@ impl PlotStore for PostgresPlot {
         })
     }
 
-    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError> {
+    fn receive(
+        &mut self,
+        generation: Generation,
+        arrival: &Arrival,
+    ) -> Result<Reception, PlotError> {
         self.change(generation, |state| {
-            let change = match state.receive(generation, arrival)? {
-                Reception::New => Change::arrival(arrival)?,
+            let receipt = state.receive(generation, arrival)?;
+            let change = match receipt.reception() {
+                Reception::New => Change::arrival(arrival, receipt.forgotten())?,
                 Reception::Known | _ => Change::Unchanged,
             };
-            Ok(((), change))
+            Ok((receipt.reception(), change))
         })
     }
 

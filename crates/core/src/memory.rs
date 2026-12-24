@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::draft::{DraftArithError, KeyExpiry, WriteOp, WriteOpRef, parse_decimal_i64};
 use crate::effect::{EffectSlot, IntentOutcome, RecordedOutcome};
 use crate::fence::{Generation, InputPos, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
-use crate::inbox::Arrival;
+use crate::inbox::{Arrival, Reception};
 use crate::plot::{
     CursorAdvance, FencedCommand, FencedReply, PlotError, PlotSnapshot, PlotStore, TurnCommit,
 };
@@ -102,9 +102,14 @@ impl PlotStore for MemoryPlot {
         self.state.save_session_bootstrap(generation, bootstrap)
     }
 
-    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError> {
-        let _reception = self.state.receive(generation, arrival)?;
-        Ok(())
+    fn receive(
+        &mut self,
+        generation: Generation,
+        arrival: &Arrival,
+    ) -> Result<Reception, PlotError> {
+        self.state
+            .receive(generation, arrival)
+            .map(|receipt| receipt.reception())
     }
 
     fn advance_level0_cursor(
@@ -563,7 +568,7 @@ mod tests {
             event(b"102"),
             Arrival::Passed(seq(1, b"103")),
         ] {
-            plot.receive(g, &arrival).expect("receive");
+            let _reception = plot.receive(g, &arrival).expect("receive");
         }
         let point = plot.claim().expect("claim");
         let resume = point.effective_resume_point().expect("session");

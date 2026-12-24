@@ -4,7 +4,7 @@
 //! has to be told before it forgets an event, and how the program is made to believe that it talks
 //! to the service itself.
 
-use lenticel_core::{Arrival, PlotSnapshot, SessionBootstrap};
+use lenticel_core::{Arrival, PlotSnapshot, Reception, SessionBootstrap};
 
 use crate::death::Death;
 use crate::inbox::{Event, Room};
@@ -58,8 +58,8 @@ pub(crate) trait Line {
     /// Connects to the service, unless that is done.
     fn connect(&mut self) -> Result<(), Death>;
 
-    /// The Plot has the last [`Happening::Write`].
-    fn written(&mut self, write: Write) -> Result<(), Death>;
+    /// The Plot has the last [`Happening::Write`], if this was not there before.
+    fn written(&mut self, write: Write, reception: Reception) -> Result<(), Death>;
 
     /// Tells the program what is not part of any turn. Called only while none is open.
     async fn between_turns(&mut self) -> Result<(), Death>;

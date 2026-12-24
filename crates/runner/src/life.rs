@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 
 use lenticel_core::{
-    Arrival, CursorAdvance, Draft, Generation, InputPos, PlotSnapshot, PlotStore, TurnCommit,
+    CursorAdvance, Draft, Generation, InputPos, PlotSnapshot, PlotStore, Reception, TurnCommit,
     TurnId, TurnOrigin, TurnTrigger,
 };
 use lenticel_http::{Destinations, EffectPort, PortEvent};
@@ -181,8 +181,8 @@ impl Life<'_> {
                 ports.line.connect()
             }
             Happening::Write(write) => {
-                self.keep(&write, store)?;
-                ports.line.written(write)
+                let reception = self.keep(&write, store)?;
+                ports.line.written(write, reception)
             }
             Happening::Reached(turn) => {
                 if self.running.is_some() {
@@ -202,19 +202,20 @@ impl Life<'_> {
     }
 
     /// Keeps what the service sent before the service may forget it, also while a turn is open.
-    fn keep(&mut self, write: &Write, store: &mut impl PlotStore) -> Result<(), Death> {
+    fn keep(&mut self, write: &Write, store: &mut impl PlotStore) -> Result<Reception, Death> {
         match write {
             Write::Session(bootstrap) => {
                 store.save_session_bootstrap(self.generation, bootstrap)?;
+                Ok(Reception::New)
             }
             Write::Arrival(arrival) => {
-                store.receive(self.generation, arrival)?;
-                if let Arrival::Event(event) = arrival {
+                let reception = store.receive(self.generation, arrival)?;
+                if let (Reception::New, Some(event)) = (reception, arrival.event()) {
                     self.inbox.add(Event::try_from(event)?);
                 }
+                Ok(reception)
             }
         }
-        Ok(())
     }
 
     /// Opens a turn for the next event if the program is ready for it.

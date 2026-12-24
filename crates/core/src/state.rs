@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::effect::{EffectRecord, EffectSlot, IntentOutcome, RecordedOutcome};
 use crate::fence::{Generation, InputPos, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
-use crate::inbox::{Arrival, Inbox, ReceivedEvent, Reception};
+use crate::inbox::{Arrival, Inbox, Known, Receipt, ReceivedEvent, Reception};
 use crate::plot::{CursorAdvance, PlotError, PlotSnapshot, TurnCommit};
 use crate::turn::{OpenTurn, OpenedTurn, TurnTrigger};
 
@@ -22,6 +22,7 @@ pub struct PlotState {
     session_bootstrap: Option<SessionBootstrap>,
     upstream_cursor: Option<UpstreamCursor>,
     inbox: Inbox,
+    known: Known,
     /// Journal of `open_turn`; empty when no turn is open.
     effects: BTreeMap<EffectSlot, EffectRecord>,
 }
@@ -31,7 +32,11 @@ impl PlotState {
     ///
     /// `effects` is the journal of the snapshot's open turn.
     #[must_use]
-    pub fn claimed(snapshot: PlotSnapshot, effects: BTreeMap<EffectSlot, EffectRecord>) -> Self {
+    pub fn claimed(
+        mut snapshot: PlotSnapshot,
+        effects: BTreeMap<EffectSlot, EffectRecord>,
+    ) -> Self {
+        let known = snapshot.take_known().into();
         let (generation, input_pos, open_turn, session_bootstrap, upstream_cursor, inbox) =
             snapshot.into_parts();
         Self {
@@ -41,6 +46,7 @@ impl PlotState {
             session_bootstrap,
             upstream_cursor,
             inbox: inbox.into(),
+            known,
             effects,
         }
     }
@@ -90,7 +96,8 @@ impl PlotState {
         Ok(
             PlotSnapshot::new(next_gen, self.input_pos, self.open_turn.clone())
                 .with_session_state(self.session_bootstrap.clone(), self.upstream_cursor.clone())
-                .with_inbox(self.inbox.iter().cloned().collect()),
+                .with_inbox(self.inbox.iter().cloned().collect())
+                .with_known(self.known.iter().copied().collect()),
         )
     }
 
@@ -294,19 +301,26 @@ impl PlotState {
         &mut self,
         generation: Generation,
         arrival: &Arrival,
-    ) -> Result<Reception, PlotError> {
+    ) -> Result<Receipt, PlotError> {
         self.verify_owner(generation)?;
         self.validate_cursor_epoch(arrival.cursor())?;
         if self.upstream_cursor.as_ref() == Some(arrival.cursor())
             || self.inbox.contains(arrival.cursor())
         {
-            return Ok(Reception::Known);
+            return Ok(Receipt::KNOWN);
         }
-        if let Arrival::Event(event) = arrival {
+        let forgotten = match arrival.identity() {
+            None => Vec::new(),
+            Some(identity) => match self.known.add(identity) {
+                None => return Ok(Receipt::KNOWN),
+                Some(forgotten) => forgotten,
+            },
+        };
+        if let Some(event) = arrival.event() {
             self.inbox.push(event.clone());
         }
         self.upstream_cursor = Some(arrival.cursor().clone());
-        Ok(Reception::New)
+        Ok(Receipt::new(Reception::New, forgotten))
     }
 
     /// Moves the cursor without a turn; see [`PlotStore::advance_level0_cursor`](crate::PlotStore::advance_level0_cursor).

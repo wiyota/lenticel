@@ -8,7 +8,7 @@ use crate::effect::{EffectKey, EffectOccurrence, EffectSlot, IntentOutcome, Reco
 use crate::fence::{
     Generation, InputPos, ResumePoint, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor,
 };
-use crate::inbox::{Arrival, ReceivedEvent};
+use crate::inbox::{Arrival, KnownEvent, ReceivedEvent, Reception};
 use crate::turn::{OpenTurn, OpenedTurn, TurnTrigger};
 
 /// Atomic Level-0 command executed on the Plot behind the [`Generation`] fence.
@@ -60,6 +60,7 @@ pub struct PlotSnapshot {
     session_bootstrap: Option<SessionBootstrap>,
     upstream_cursor: Option<UpstreamCursor>,
     inbox: Vec<ReceivedEvent>,
+    known: Vec<KnownEvent>,
 }
 
 impl PlotSnapshot {
@@ -77,6 +78,7 @@ impl PlotSnapshot {
             session_bootstrap: None,
             upstream_cursor: None,
             inbox: Vec::new(),
+            known: Vec::new(),
         }
     }
 
@@ -97,6 +99,18 @@ impl PlotSnapshot {
     pub fn with_inbox(mut self, inbox: Vec<ReceivedEvent>) -> Self {
         self.inbox = inbox;
         self
+    }
+
+    /// Attaches the events that upstream may send again, those to forget first at the front.
+    #[must_use]
+    pub fn with_known(mut self, known: Vec<KnownEvent>) -> Self {
+        self.known = known;
+        self
+    }
+
+    /// The events that upstream may send again, for the state that remembers them from now on.
+    pub(crate) fn take_known(&mut self) -> Vec<KnownEvent> {
+        std::mem::take(&mut self.known)
     }
 
     pub(crate) fn into_parts(
@@ -531,13 +545,19 @@ pub trait PlotStore {
     /// An upstream that keeps every event until it is acknowledged does not need this:
     /// its events go straight to [`PlotStore::open_turn`].
     ///
-    /// Receiving the latest arrival, or an event that still waits, again changes nothing.
+    /// Receiving the latest arrival, or an event that still waits, again changes nothing. Nor does
+    /// an [`Arrival::Named`] event that the Plot knows, though its turn may be over. Upstream has
+    /// to be told again that such an event arrived.
     ///
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::SessionEpochViolation`], or
     /// [`PlotError::Backend`].
-    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError>;
+    fn receive(
+        &mut self,
+        generation: Generation,
+        arrival: &Arrival,
+    ) -> Result<Reception, PlotError>;
 
     /// Fenced cursor checkpoint for **Level-0 Workers** (where no `commit_turn` runs).
     ///
