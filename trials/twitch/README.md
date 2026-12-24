@@ -40,3 +40,15 @@ that talk back or stay without a subscription, and allows three sessions.
 | Twurple | 1 | `kill` | 3–9 s | 5 | 3 | 0 |
 
 With one runner, what happens while it is replaced is lost.
+
+## At the real Twitch
+
+[`probe.mjs`](probe.mjs) asks the real Twitch what its documentation leaves open: above all whether
+several connections get the same content for one event, which is how Lenticel recognizes it. It writes
+in the chat of the user's own channel and changes its title for half a minute.
+
+1. Register an app at <https://dev.twitch.tv/console/apps>, a confidential one, with
+   `http://localhost` as its redirect URL.
+2. Put its id and a secret into `~/.config/lenticel/twitch-credentials`, one a line.
+3. `node login.mjs` prints a link where the user allows the app, and adds a refresh token to the file.
+4. `node probe.mjs`
