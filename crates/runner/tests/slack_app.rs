@@ -167,7 +167,7 @@ async fn run_until(
     plot: &mut MemoryPlot,
     service: &Service,
     marks: &TempDir,
-    is_done: impl Fn(&State) -> bool + Send,
+    is_done: impl Fn(&State) -> bool + Send + Sync,
 ) {
     let worker = worker(service, marks, "xapp-real");
     let waiting = async {
