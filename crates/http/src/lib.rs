@@ -5,11 +5,13 @@
 //! answered from the journal of an earlier attempt, or has to wait.
 
 mod body;
+mod done;
 mod effects;
 mod exchange;
 mod port;
 
 pub use body::NonceField;
+pub use done::DoneBefore;
 pub use effects::{EffectError, RequestId, Step, TurnEffects};
 pub use exchange::{Destination, DestinationError, Destinations};
 pub use port::{EffectPort, PortEvent};

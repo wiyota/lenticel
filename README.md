@@ -35,12 +35,12 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   `KeyExpiry`, `Draft`, `RecordedOutcome`, `EffectRecord`, `IntentOutcome`,
   `ReplayDecision`, `FencedCommand`, `TurnCommit`, `PlotStore`) and the
   reference in-memory `MemoryPlot`.
-- [`crates/ws`](crates/ws): Connection port. Keeps a Discord Gateway session connected
-  and serves the container a local Gateway in its place.
+- [`crates/ws`](crates/ws): Connection port. Keeps a session with Discord or a
+  connection to Slack, and serves the container a local one in its place.
 - [`crates/http`](crates/http): Effect port. Sends the container's requests to one service,
   and answers a rerun from the journal instead of sending them again.
-- [`crates/runner`](crates/runner): Runs one Discord bot as a child process: one turn at a
-  time, committed with its position, started again when it dies.
+- [`crates/runner`](crates/runner): Runs one Discord bot or Slack app as a child
+  process: one turn at a time, committed with its position, started again when it dies.
 - [`hooks/node`](hooks/node): Preload for Node.js programs. Points their connections at
   Lenticel and tells when a turn is over.
 - [`hooks/python`](hooks/python): The same for asyncio programs in Python.
@@ -55,6 +55,7 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   outlives runners killed by an experiment.
 - [`trials/discord`](trials/discord): Kills a bot at a real Discord again and again, and counts
   its answers.
+- [`trials/slack`](trials/slack): The same with an app on Slack's own library, at a simulated Slack.
 - [`specs/lenticel.qnt`](specs/lenticel.qnt): Formal Quint specification of
   generation fencing, mid-turn effect journaling, and end-of-turn atomic commit,
   paired with [`specs/lenticel_test.qnt`](specs/lenticel_test.qnt).

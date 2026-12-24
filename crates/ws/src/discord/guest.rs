@@ -4,25 +4,18 @@
 //! it a new session, whose first frames are the saved bootstrap. The real
 //! session goes on behind it.
 
-use std::collections::VecDeque;
-use std::time::Duration;
-
-use futures_util::{SinkExt as _, StreamExt as _};
 use lenticel_core::SessionBootstrap;
 use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
-use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{WebSocketStream, accept_async};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite;
 
 use super::LinkError;
 use super::frame::{GuestFrame, ToGuest, parse, write};
 use super::session::saved_frames;
+use crate::guest::{FromGuest, GuestSocket};
 
 /// Heartbeat interval announced to the container, close to Discord's own.
 const HEARTBEAT_MS: u64 = 41_250;
-/// Longest wait for a WebSocket handshake.
-const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// What the container asked for.
 #[non_exhaustive]
@@ -62,25 +55,14 @@ impl GuestListener {
     ///
     /// Returns the error of the listening socket.
     pub async fn accept(&self) -> std::io::Result<GuestConnection> {
-        loop {
-            let (stream, _address) = self.listener.accept().await?;
-            match timeout(HANDSHAKE, accept_async(stream)).await {
-                Ok(Ok(socket)) => return self.greet(socket),
-                Ok(Err(error)) => tracing::warn!(%error, "a container failed to connect"),
-                Err(_) => tracing::warn!("a container did not finish connecting"),
-            }
-        }
-    }
-
-    fn greet(&self, socket: WebSocketStream<TcpStream>) -> std::io::Result<GuestConnection> {
+        let mut socket = GuestSocket::accept(&self.listener).await?;
         let hello = ToGuest::Hello {
             interval_ms: HEARTBEAT_MS,
         };
-        let hello = hello.write().map_err(std::io::Error::other)?;
+        socket.push(hello.write().map_err(std::io::Error::other)?);
         Ok(GuestConnection {
             socket,
             url: self.url.clone(),
-            outbox: VecDeque::from([Message::text(hello)]),
         })
     }
 }
@@ -90,9 +72,8 @@ impl GuestListener {
 /// Every method can be cancelled: a frame that was not sent yet goes out with the next call.
 #[derive(Debug)]
 pub struct GuestConnection {
-    socket: WebSocketStream<TcpStream>,
+    socket: GuestSocket,
     url: String,
-    outbox: VecDeque<Message>,
 }
 
 impl GuestConnection {
@@ -102,15 +83,9 @@ impl GuestConnection {
     /// polled while a turn runs.
     pub async fn next(&mut self) -> Option<GuestEvent> {
         loop {
-            self.flush().await.ok()?;
             let text = match self.socket.next().await? {
-                Ok(Message::Text(text)) => text,
-                Ok(Message::Pong(payload)) => match payload.as_ref().try_into() {
-                    Ok(probe) => return Some(GuestEvent::Reached(u64::from_be_bytes(probe))),
-                    Err(_) => continue,
-                },
-                Ok(Message::Close(_)) | Err(_) => return None,
-                Ok(_) => continue,
+                FromGuest::Text(text) => text,
+                FromGuest::Reached(probe) => return Some(GuestEvent::Reached(probe)),
             };
             match self.answer(&text) {
                 Ok(None) => {}
@@ -140,23 +115,24 @@ impl GuestConnection {
             .pointer_mut("/d/resume_gateway_url")
             .ok_or_else(|| LinkError::Malformed("READY without resume_gateway_url".to_owned()))?;
         *address = Value::String(self.url.clone());
-        self.outbox.push_back(Message::text(write(&ready)?));
-        self.outbox.extend(frames.map(Message::text));
+        self.socket.push(write(&ready)?);
+        for frame in frames {
+            self.socket.push(frame);
+        }
         Ok(())
     }
 
     /// Queues one frame. It is on its way once [`GuestConnection::flush`] or
     /// [`GuestConnection::next`] has run.
     pub fn push(&mut self, frame: impl Into<String>) {
-        self.outbox.push_back(Message::text(frame.into()));
+        self.socket.push(frame);
     }
 
     /// Queues a ping numbered `probe`, which comes back as [`GuestEvent::Reached`].
     ///
     /// WebSocket clients answer pings themselves, in order with the frames.
     pub fn probe(&mut self, probe: u64) {
-        let payload = probe.to_be_bytes().to_vec();
-        self.outbox.push_back(Message::Ping(payload.into()));
+        self.socket.probe(probe);
     }
 
     /// Tells the container that its session is gone, so that it identifies again.
@@ -167,8 +143,7 @@ impl GuestConnection {
     ///
     /// Returns [`LinkError::Malformed`] if the frame cannot be encoded.
     pub fn reset(&mut self) -> Result<(), LinkError> {
-        self.outbox
-            .push_back(Message::text(ToGuest::SessionLost.write()?));
+        self.socket.push(ToGuest::SessionLost.write()?);
         Ok(())
     }
 
@@ -178,18 +153,13 @@ impl GuestConnection {
     ///
     /// Returns the error of the connection, which is then of no more use.
     pub async fn flush(&mut self) -> Result<(), tungstenite::Error> {
-        while let Some(frame) = self.outbox.front() {
-            self.socket.feed(frame.clone()).await?;
-            let _sent = self.outbox.pop_front();
-        }
         self.socket.flush().await
     }
 
     fn answer(&mut self, text: &str) -> Result<Option<GuestEvent>, LinkError> {
         match GuestFrame::read(text)? {
             GuestFrame::Heartbeat => {
-                let ack = ToGuest::HeartbeatAck.write()?;
-                self.outbox.push_back(Message::text(ack));
+                self.socket.push(ToGuest::HeartbeatAck.write()?);
             }
             GuestFrame::Identify(data) => return Ok(Some(GuestEvent::Identified(data.to_owned()))),
             // Its memory may be ahead of the Plot, so it starts over from the bootstrap.

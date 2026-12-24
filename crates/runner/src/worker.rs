@@ -18,6 +18,7 @@ use crate::guest::{Guest, Program};
 use crate::life::live;
 use crate::line::Source;
 use crate::path::Service;
+use crate::slack::Slack;
 
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
@@ -47,11 +48,19 @@ pub(crate) enum Requests {
 pub enum Platform {
     /// A bot on Discord.
     Discord(Discord),
+    /// An app on Slack.
+    Slack(Slack),
 }
 
 impl From<Discord> for Platform {
     fn from(discord: Discord) -> Self {
         Self::Discord(discord)
+    }
+}
+
+impl From<Slack> for Platform {
+    fn from(slack: Slack) -> Self {
+        Self::Slack(slack)
     }
 }
 
@@ -92,7 +101,7 @@ impl Worker {
     ///
     /// Messages to a Discord channel carry a nonce by which Discord recognizes a second
     /// one for a few minutes, so sending those again is safe if the runner is
-    /// back by then. Other requests, such as reactions or edits, have none.
+    /// back by then. Other requests, such as reactions or edits, have none, nor has any to Slack.
     /// The nonce replaces the program's own.
     #[must_use]
     pub const fn on_ambiguity(mut self, policy: AmbiguousPolicy) -> Self {
@@ -140,6 +149,7 @@ impl Worker {
         };
         match &self.platform {
             Platform::Discord(discord) => discord.urls().into_iter().map(at).collect(),
+            Platform::Slack(slack) => slack.urls().into_iter().map(at).collect(),
         }
     }
 
@@ -162,6 +172,7 @@ impl Worker {
     pub(crate) fn destinations(&self) -> Result<Destinations, DestinationError> {
         match &self.platform {
             Platform::Discord(discord) => discord.add_to(self.services.clone()),
+            Platform::Slack(slack) => slack.add_to(self.services.clone()),
         }
     }
 
@@ -178,9 +189,11 @@ impl Worker {
 
     /// What the program draws random values from while it handles `event`.
     pub(crate) fn seed(&self, event: &str) -> Seed {
-        match &self.platform {
-            Platform::Discord(discord) => Seed::of(discord.token(), event.as_bytes()),
-        }
+        let token = match &self.platform {
+            Platform::Discord(discord) => discord.token(),
+            Platform::Slack(slack) => slack.token(),
+        };
+        Seed::of(token, event.as_bytes())
     }
 
     /// How long an open turn may be silent.
@@ -256,6 +269,7 @@ pub(crate) async fn run_until(
 ) -> Stopped {
     match &worker.platform {
         Platform::Discord(discord) => attend(store, worker, &mut discord.source(), asked).await,
+        Platform::Slack(slack) => attend(store, worker, &mut slack.source(), asked).await,
     }
 }
 

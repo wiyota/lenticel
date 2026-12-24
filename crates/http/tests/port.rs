@@ -9,7 +9,7 @@ use lenticel_core::{
     AmbiguousPolicy, InputPos, MemoryPlot, OpenedTurn, PlotStore as _, RecordedResponse,
     TurnTrigger,
 };
-use lenticel_http::{Destination, Destinations, EffectPort, NonceField, TurnEffects};
+use lenticel_http::{Destination, Destinations, DoneBefore, EffectPort, NonceField, TurnEffects};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -43,12 +43,17 @@ impl Service {
 
 async fn answer(mut stream: TcpStream, log: Arc<Mutex<Vec<String>>>) {
     let request = read_message(&mut stream).await;
+    let is_reaction = request.starts_with("POST /reactions ");
     let count = {
         let mut log = log.lock().expect("lock");
         log.push(request);
         log.len()
     };
-    let body = format!("answer {count}");
+    let body = if is_reaction {
+        r#"{"error":"already"}"#.to_owned()
+    } else {
+        format!("answer {count}")
+    };
     let length = body.len();
     let head = format!(
         "HTTP/1.1 201 Created\r\nx-kept: yes\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n"
@@ -100,7 +105,11 @@ impl Bench {
             .with_header("authorization", "Bot real")
             .expect("header")
             .with_answer("/gateway", gateway)
-            .with_nonce(NonceField::new("/messages", "nonce").switched_on_by("enforce"));
+            .with_nonce(NonceField::new("/messages", "nonce").switched_on_by("enforce"))
+            .with_done_before(
+                DoneBefore::new("/reactions", "error", "already"),
+                RecordedResponse::new(200, Vec::new(), b"added".to_vec()),
+            );
         let destinations = Destinations::new().with("discord", destination);
         Self {
             plot,
@@ -111,7 +120,10 @@ impl Bench {
     }
 
     fn begin(&mut self) {
-        let policy = AmbiguousPolicy::Halt;
+        self.begin_with(AmbiguousPolicy::Halt);
+    }
+
+    fn begin_with(&mut self, policy: AmbiguousPolicy) {
         let effects = TurnEffects::new(self.generation(), &self.opened, policy);
         self.port.begin(effects.for_event(b"event 1"));
     }
@@ -322,6 +334,33 @@ async fn a_request_sent_again_has_the_same_nonce() {
         panic!("two requests: {received:?}");
     };
     assert_eq!(nonce(one), nonce(two), "the service sees one message");
+}
+
+#[tokio::test]
+async fn what_was_done_before_a_crash_is_no_error() {
+    let service = Service::start().await;
+    let mut first = Bench::start(MemoryPlot::new(), &service.url).await;
+    first.begin();
+    let refused = first.request("POST", "/reactions", "a").await;
+    assert!(refused.ends_with(r#"{"error":"already"}"#), "{refused}");
+    // The runner dies before the answer to the next one.
+    let address = first.address.clone();
+    let mut container = TcpStream::connect(address).await.expect("connect");
+    let request = "POST /reactions HTTP/1.1\r\nhost: discord\r\ncontent-type: text/plain\r\ncontent-length: 1\r\n\r\nb";
+    let sent = container.write_all(request.as_bytes()).await;
+    sent.expect("send");
+    let arrived = timeout(LIMIT, first.port.next()).await.expect("in time");
+    let handled = first
+        .port
+        .handle(&mut first.plot, arrived.expect("serving"));
+    handled.expect("sent");
+
+    let mut second = Bench::start(first.plot, &service.url).await;
+    second.begin_with(AmbiguousPolicy::RetrySend);
+    let still = second.request("POST", "/reactions", "a").await;
+    assert!(still.ends_with(r#"{"error":"already"}"#), "{still}");
+    let added = second.request("POST", "/reactions", "b").await;
+    assert!(added.ends_with("added"), "{added}");
 }
 
 #[test]

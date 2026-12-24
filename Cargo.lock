@@ -899,7 +899,12 @@ version = "0.0.1"
 dependencies = [
  "fastrand",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "lenticel-core",
+ "lenticel-tls",
  "proptest",
  "rustls",
  "serde",
@@ -907,7 +912,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]

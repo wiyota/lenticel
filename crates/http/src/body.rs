@@ -52,10 +52,8 @@ impl NonceField {
         self
     }
 
-    pub(crate) fn is_for(&self, path_and_query: &str) -> bool {
-        let path = path_and_query.split_once('?');
-        path.map_or(path_and_query, |(path, _)| path)
-            .ends_with(&self.path_end)
+    pub(crate) fn is_for(&self, path: &str) -> bool {
+        path.ends_with(&self.path_end)
     }
 
     fn remove(&self, object: &mut Map<String, Value>) {
