@@ -47,6 +47,6 @@ as it is without Lenticel.
 - A thread counts only if it was started with `run_in_executor` or `asyncio.to_thread`.
 - Not repeated: the time, the order of a `set` of strings, the randomness of `random.Random()`
   objects, NumPy and other threads, and which of two concurrent tasks draws first.
-- With `LENTICEL_POLLS`, a program without asyncio works if it handles its events before it asks for
-  the next ones. If it handles them in threads of its own, its turns are over too early.
+- With `LENTICEL_POLLS`, a program without asyncio works if its main thread handles its events before
+  it asks for the next ones. If it handles them in threads of its own, its turns are over too early.
 - The program's own `sitecustomize` module is not loaded.

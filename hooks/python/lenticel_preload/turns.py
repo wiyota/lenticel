@@ -65,6 +65,7 @@ class Polls:
 
     def __init__(self, paths: str) -> None:
         self._asks_for_events = origin.poll_paths(paths)
+        self.are_expected = bool(paths)
         # Whether the answer has begun, by the connection.
         self._asked: "weakref.WeakKeyDictionary[object, bool]" = weakref.WeakKeyDictionary()
         self.answers = 0
@@ -151,6 +152,9 @@ class Turns:
     def chance(self) -> Chance | None:
         """The random values of the turn whose code is running."""
         cause = self._cause_now()
+        if cause is None and self._polls.are_expected and _is_blocking():
+            # The program handles an event before it asks for the next one.
+            cause = self._cause_by_event()
         return None if cause is None else cause.turn.chance
 
     def _check_later(self, turn: Turn) -> None:
@@ -405,6 +409,12 @@ class Turns:
 def _open(cause: Cause | None) -> Cause | None:
     """`cause`, unless its turn is past."""
     return None if cause is None or cause.turn.is_past else cause
+
+
+def _is_blocking() -> bool:
+    """Whether this is the main thread and runs no event loop."""
+    is_main = threading.current_thread() is threading.main_thread()
+    return is_main and asyncio._get_running_loop() is None
 
 
 def _task_of(handle: events.Handle) -> asyncio.Task | None:

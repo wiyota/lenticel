@@ -12,7 +12,24 @@ use serde_json::Value;
 pub struct DoneBefore {
     path_end: String,
     field: String,
-    value: String,
+    text: Text,
+}
+
+/// Which text says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Text {
+    Whole(String),
+    /// More follows, such as an explanation.
+    Start(String),
+}
+
+impl Text {
+    fn is(&self, said: &str) -> bool {
+        match self {
+            Self::Whole(whole) => said == whole,
+            Self::Start(start) => said.starts_with(start),
+        }
+    }
 }
 
 impl DoneBefore {
@@ -27,7 +44,21 @@ impl DoneBefore {
         Self {
             path_end: path_end.into(),
             field: field.into(),
-            value: value.into(),
+            text: Text::Whole(value.into()),
+        }
+    }
+
+    /// The same, but `field` only has to start with `start`.
+    #[must_use]
+    pub fn starting(
+        path_end: impl Into<String>,
+        field: impl Into<String>,
+        start: impl Into<String>,
+    ) -> Self {
+        Self {
+            path_end: path_end.into(),
+            field: field.into(),
+            text: Text::Start(start.into()),
         }
     }
 
@@ -36,7 +67,10 @@ impl DoneBefore {
         path.ends_with(&self.path_end)
             && response(outcome)
                 .and_then(|response| serde_json::from_slice::<Value>(response.body()).ok())
-                .is_some_and(|answer| answer.get(&self.field) == Some(&Value::from(&*self.value)))
+                .is_some_and(|answer| {
+                    let said = answer.get(&self.field).and_then(Value::as_str);
+                    said.is_some_and(|said| self.text.is(said))
+                })
     }
 }
 
@@ -64,6 +98,9 @@ mod tests {
         for other in [r#"{"error":"other"}"#, r#"{"ok":true}"#, "already"] {
             assert!(!done.is_said_by("/api/add", &says(other)), "{other}");
         }
+        let start = DoneBefore::starting("/add", "error", "alr");
+        assert!(start.is_said_by("/api/add", &already));
+        assert!(!start.is_said_by("/api/add", &says(r#"{"error":"not already"}"#)));
         let failure = RecordedOutcome::TransportFailure {
             kind: FailureKind::TimedOut,
             detail: "already".to_owned(),

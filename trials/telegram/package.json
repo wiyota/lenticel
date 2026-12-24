@@ -1,0 +1,10 @@
+{
+  "name": "lenticel-telegram-trial",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Kills a bot on a simulated Telegram again and again, and counts its answers.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": { "grammy": "1.48.0" }
+}

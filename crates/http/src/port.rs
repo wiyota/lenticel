@@ -21,6 +21,7 @@ use tokio::task::JoinSet;
 
 use crate::effects::{Attempt, EffectError, RequestId, Step, TurnEffects};
 use crate::exchange::{Cause, DestinationError, Destinations, Outbound, Sender};
+use crate::poll::Poll;
 
 /// Largest request accepted from the container.
 const LARGEST_REQUEST: usize = 32 * 1024 * 1024;
@@ -120,7 +121,7 @@ impl EffectPort {
             let Some(finished) = self.exchanges.join_next().await else {
                 break;
             };
-            self.handle(store, PortEvent(finished.unwrap_or(Event::Untracked)))?;
+            let _no_poll = self.handle(store, PortEvent(finished.unwrap_or(Event::Untracked)))?;
         }
         Ok(())
     }
@@ -151,7 +152,7 @@ impl EffectPort {
         }
     }
 
-    /// Carries out one event, journaling it in `store`.
+    /// Carries out one event, journaling it in `store`, or returns a [`Poll`] for the caller to answer.
     ///
     /// # Errors
     ///
@@ -160,18 +161,26 @@ impl EffectPort {
         &mut self,
         store: &mut impl PlotStore,
         PortEvent(event): PortEvent,
-    ) -> Result<(), EffectError> {
+    ) -> Result<Option<Poll>, EffectError> {
         match event {
-            Event::Untracked => Ok(()),
-            Event::Arrived(outbound, reply) => self.arrived(store, outbound, reply),
+            Event::Untracked => {}
+            Event::Arrived(outbound, reply) if self.is_poll(&outbound) => {
+                return Ok(Some(Poll::new(outbound, reply)));
+            }
+            Event::Arrived(outbound, reply) => self.arrived(store, outbound, reply)?,
             Event::Finished(request, outcome) => {
                 if let Some(turn) = &mut self.turn {
                     turn.finished(store, request, outcome.clone())?;
                 }
                 self.answer(request, outcome);
-                Ok(())
             }
         }
+        Ok(None)
+    }
+
+    fn is_poll(&self, outbound: &Outbound) -> bool {
+        let destination = self.destinations.of(outbound);
+        destination.is_some_and(|destination| destination.is_polled_by(outbound))
     }
 
     fn arrived(

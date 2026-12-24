@@ -110,7 +110,14 @@ impl Bench {
                 DoneBefore::new("/reactions", "error", "already"),
                 RecordedResponse::new(200, Vec::new(), b"added".to_vec()),
             );
-        let destinations = Destinations::new().with("discord", destination);
+        let with_token = Destination::new(url)
+            .expect("URL")
+            .with_secret_in_path("bot", "1:real")
+            .expect("token")
+            .with_polls("/getEvents");
+        let destinations = Destinations::new()
+            .with("discord", destination)
+            .with("telegram", with_token);
         Self {
             plot,
             port: EffectPort::new(generation, listener, destinations).expect("port"),
@@ -171,7 +178,12 @@ impl Bench {
                 event = timeout(LIMIT, self.port.next()) => event.expect("in time"),
             };
             let handled = self.port.handle(&mut self.plot, event.expect("serving"));
-            handled.expect("the turn goes on");
+            if let Some(poll) = handled.expect("the turn goes on") {
+                let limit = poll.parameter("limit").unwrap_or_default();
+                let events = format!("{limit} events").into_bytes();
+                let answered = poll.answer(RecordedResponse::new(200, Vec::new(), events));
+                answered.expect("still waiting");
+            }
         }
     }
 }
@@ -219,6 +231,32 @@ async fn a_host_without_a_destination_is_refused() {
     assert!(answer.ends_with("answer 1"), "{answer}");
     assert_eq!(service.received().len(), 1, "only the known host");
     assert_eq!(bench.port.end().expect("complete").len(), 1, "one effect");
+}
+
+#[tokio::test]
+async fn a_token_in_the_path_is_replaced() {
+    let service = Service::start().await;
+    let mut bench = Bench::start(MemoryPlot::new(), &service.url).await;
+    for path in ["/bot1:x/send?bot=x", "/file/bot1:x/bot.txt", "/other"] {
+        let _answer = bench.request_to("telegram", "GET", path).await;
+    }
+    let received = service.received();
+    let paths = received.iter().map(|request| request.split(' ').nth(1));
+    let wanted = ["/bot1:real/send?bot=x", "/file/bot1:real/bot.txt", "/other"];
+    assert!(paths.eq(wanted.map(Some)), "{received:?}");
+}
+
+#[tokio::test]
+async fn a_request_for_events_is_left_to_the_runner() {
+    let service = Service::start().await;
+    let mut bench = Bench::start(MemoryPlot::new(), &service.url).await;
+    bench.begin();
+    let answer = bench
+        .request_to("telegram", "GET", "/bot1:x/getevents?limit=3")
+        .await;
+    assert!(answer.ends_with("3 events"), "{answer}");
+    assert!(service.received().is_empty(), "nothing is sent on");
+    assert!(bench.port.end().expect("complete").is_empty(), "no effects");
 }
 
 #[tokio::test]
@@ -353,7 +391,7 @@ async fn what_was_done_before_a_crash_is_no_error() {
     let handled = first
         .port
         .handle(&mut first.plot, arrived.expect("serving"));
-    handled.expect("sent");
+    assert!(handled.expect("sent").is_none(), "no poll");
 
     let mut second = Bench::start(first.plot, &service.url).await;
     second.begin_with(AmbiguousPolicy::RetrySend);

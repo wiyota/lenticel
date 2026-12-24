@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 
 /// Part of a multipart body that holds the JSON object.
-const JSON_PART: &[u8] = b"name=\"payload_json\"";
+const JSON_PART: &str = "payload_json";
 const BLANK_LINE: &[u8] = b"\r\n\r\n";
 /// Characters of a nonce. Discord takes at most 25.
 const NONCE: usize = 24;
@@ -74,12 +74,10 @@ struct WithObject {
 
 impl WithObject {
     fn find(headers: &HeaderMap, body: &[u8]) -> Option<Self> {
-        let range = boundary(headers).map_or(Some(0..body.len()), |boundary| {
-            let part = find(body, JSON_PART, 0)?;
-            let start = find(body, BLANK_LINE, part)?.checked_add(BLANK_LINE.len())?;
-            let end = find(body, format!("\r\n--{boundary}").as_bytes(), start)?;
-            Some(start..end)
-        })?;
+        let range = match boundary(headers) {
+            Some(boundary) => part(body, boundary, JSON_PART)?,
+            None => 0..body.len(),
+        };
         let object = serde_json::from_slice(body.get(range.clone())?).ok()?;
         Some(Self { object, range })
     }
@@ -164,6 +162,19 @@ fn boundary(headers: &HeaderMap) -> Option<&str> {
         let value = value.trim().trim_matches('"');
         (name.trim().eq_ignore_ascii_case("boundary") && !value.is_empty()).then_some(value)
     })
+}
+
+/// The field `name`, if `body` is multipart.
+pub(crate) fn field<'a>(headers: &HeaderMap, body: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    body.get(part(body, boundary(headers)?, name)?)
+}
+
+/// Where the content of the part `name` is in a multipart `body`.
+fn part(body: &[u8], boundary: &str, name: &str) -> Option<Range<usize>> {
+    let named = find(body, format!("name=\"{name}\"").as_bytes(), 0)?;
+    let start = find(body, BLANK_LINE, named)?.checked_add(BLANK_LINE.len())?;
+    let end = find(body, format!("\r\n--{boundary}").as_bytes(), start)?;
+    Some(start..end)
 }
 
 /// Adds `bytes`, but not the occurrences of `skipped`.

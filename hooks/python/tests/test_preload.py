@@ -14,10 +14,11 @@ from pathlib import Path
 HOOK = Path(__file__).parent.parent
 
 
-def start(source: str, **env: str) -> subprocess.Popen:
+def start(source: str, stdin=None, **env: str) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-c", source],
         env={**os.environ, "PYTHONPATH": str(HOOK), "no_proxy": "*", **env},
+        stdin=stdin,
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -351,6 +352,33 @@ asyncio.run(main())
             wanted = [(f"/first/{name}", False), (f"/last/{name}", False)]
             self.assertEqual(asked, wanted)
             asked.clear()
+
+    def test_a_program_without_asyncio_draws_the_same_random_values_again(self):
+        control, control_at = listen()
+        self.addCleanup(control.close)
+        program = start(
+            "import random\nwhile True:\n    input()\n    print(random.random(), flush=True)",
+            subprocess.PIPE,
+            LENTICEL_CONTROL=control_at,
+            LENTICEL_POLLS="/poll",
+        )
+        self.addCleanup(program.stdin.close)
+        self.addCleanup(program.stdout.close)
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+        runner = control.accept()[0]
+        reports = runner.makefile("r")
+        self.addCleanup(runner.close)
+        self.addCleanup(reports.close)
+        drawn = []
+        for name, seed in ((1, "01"), (2, "02"), (3, "01")):
+            runner.sendall(f"begin {name} {seed * 32}\n".encode())
+            self.assertEqual(reports.readline(), f"begun {name}\n")
+            program.stdin.write("\n")
+            program.stdin.flush()
+            drawn.append(program.stdout.readline())
+        self.assertNotEqual(drawn[0], drawn[1])
+        self.assertEqual(drawn[0], drawn[2])
 
 
 if __name__ == "__main__":
