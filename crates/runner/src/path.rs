@@ -88,7 +88,7 @@ pub(crate) async fn watch(
         let before = *told.borrow();
         let path = before.after(tried);
         if path != before {
-            tracing::info!(?path, "the way to Discord");
+            tracing::info!(?path, "the way to the platform");
             let _former = told.send_replace(path);
         }
         sleep(if path == Path::Open { term } else { retry }).await;

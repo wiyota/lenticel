@@ -15,7 +15,7 @@ use lenticel_core::{
     PlotError, PlotSnapshot, PlotStore, RecordedOutcome, SessionBootstrap, TurnCommit, TurnId,
     TurnOrigin, TurnTrigger, UpstreamCursor,
 };
-use lenticel_runner::{DiscordWorker, FailedEvent, Hooks, Program, Stopped, keep, run};
+use lenticel_runner::{FailedEvent, Hooks, Program, Stopped, Worker, keep, run};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -168,7 +168,11 @@ impl Discord {
 }
 
 /// The bot, with a directory where it remembers which deaths are done.
-fn worker(discord: &Discord, marks: &TempDir) -> DiscordWorker {
+fn worker(discord: &Discord, marks: &TempDir) -> Worker {
+    worker_at(discord.gateway, discord.api, marks)
+}
+
+fn worker_at(gateway: SocketAddr, api: SocketAddr, marks: &TempDir) -> Worker {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let hooks = Hooks::unpack(&marks.path().join("hooks")).expect("hooks");
     let program = Program::new("node")
@@ -176,14 +180,13 @@ fn worker(discord: &Discord, marks: &TempDir) -> DiscordWorker {
         .env("MARKS", marks.path())
         .hooked(&hooks)
         .expect("hooked");
-    DiscordWorker::new(program, "real").at(
-        format!("ws://{}", discord.gateway),
-        format!("http://{}", discord.api),
-    )
+    let bot = lenticel_runner::Discord::new("real")
+        .at(format!("ws://{gateway}"), format!("http://{api}"));
+    Worker::new(program, bot)
 }
 
 /// Runs the worker until Discord has `count` messages and the turns had time to commit.
-async fn run_until(plot: &mut MemoryPlot, worker: &DiscordWorker, discord: &Discord, count: usize) {
+async fn run_until(plot: &mut MemoryPlot, worker: &Worker, discord: &Discord, count: usize) {
     let enough = async {
         while discord.received().len() < count {
             sleep(Duration::from_millis(10)).await;
@@ -538,7 +541,7 @@ impl Cable {
 /// A runner's machine, with a bot of its own, and its ways to the Gateway and the API.
 struct Machine {
     marks: TempDir,
-    worker: DiscordWorker,
+    worker: Worker,
     gateway: Cable,
     api: Cable,
 }
@@ -548,10 +551,7 @@ impl Machine {
         let marks = tempfile::tempdir().expect("directory");
         let gateway = Cable::to(discord.gateway).await;
         let api = Cable::to(discord.api).await;
-        let worker = worker(discord, &marks).at(
-            format!("ws://{}", gateway.address),
-            format!("http://{}", api.address),
-        );
+        let worker = worker_at(gateway.address, api.address, &marks);
         Self {
             marks,
             worker,

@@ -6,21 +6,25 @@
 //! starts it again and delivers the same event.
 //!
 //! [`keep`] does so on one of several machines at a time, and on another when
-//! that one dies or no longer reaches Discord.
+//! that one dies or no longer reaches the platform that sends the events.
 //!
 //! The program runs as a child process here; putting it into a container is
 //! still to come. Discord is the only source of events so far.
 
 mod control;
+mod death;
+mod discord;
 mod guest;
 mod hooks;
+mod inbox;
 mod keep;
 mod life;
+mod line;
 mod path;
-mod source;
 mod worker;
 
+pub use discord::Discord;
 pub use guest::Program;
 pub use hooks::Hooks;
 pub use keep::keep;
-pub use worker::{DiscordWorker, FailedEvent, Stopped, run};
+pub use worker::{FailedEvent, Platform, Stopped, Worker, run};

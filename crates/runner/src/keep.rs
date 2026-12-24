@@ -10,7 +10,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::path::{self, Path};
-use crate::worker::{DiscordWorker, Stopped, run_until};
+use crate::worker::{Stopped, Worker, run_until};
 
 /// How often the lease is asked for within its term, so that one lost answer does not cost it.
 const ASKED_PER_TERM: u32 = 3;
@@ -24,16 +24,16 @@ const ASKED_PER_TERM: u32 = 3;
 /// for a `term`, kills its program and waits as the others do. If a runner without the lease claims
 /// the Plot, the one that has it claims it back.
 ///
-/// A runner asks for the lease only while its machine reaches Discord. If the machine of the one
+/// A runner asks for the lease only while its machine reaches the platform. If the machine of the one
 /// that has it no longer does, it offers the lease: it frees it for a moment and takes it back
-/// unless another took it. So the program goes on where it is while no machine reaches Discord.
+/// unless another took it. So the program goes on where it is while no machine reaches it.
 ///
 /// Calls to `store` block the task, and those to `lease` a thread of their own. When `asked`
 /// is over, such as when the machine shuts down, the lease is free before this returns. When
 /// this is cancelled, the program is killed at once, and the lease freed soon after.
 pub async fn keep(
     store: &mut impl PlotStore,
-    worker: &DiscordWorker,
+    worker: &Worker,
     lease: impl Lease + Send + 'static,
     term: Duration,
     asked: impl Future<Output = ()>,
@@ -52,7 +52,7 @@ pub async fn keep(
 /// Runs `worker` whenever `tenure` lasts.
 async fn hold(
     store: &mut impl PlotStore,
-    worker: &DiscordWorker,
+    worker: &Worker,
     mut tenure: Tenure,
     term: Duration,
     asked: impl Future<Output = ()>,
@@ -133,7 +133,7 @@ fn renew(
             continue;
         }
         if has_lease && path == Path::Cut {
-            tracing::warn!("no way to Discord: offering the lease");
+            tracing::warn!("no way to the platform: offering the lease");
             // The program goes on meanwhile. Whoever takes the lease claims the Plot, which
             // stops this one if it still writes.
             let _former = told.send_replace(Instant::now().checked_add(term));

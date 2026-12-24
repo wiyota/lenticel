@@ -5,18 +5,19 @@ use std::future::pending;
 use std::time::Duration;
 
 use lenticel_core::{
-    AmbiguousPolicy, EffectSlot, Generation, OpenedTurn, PlotError, PlotStore, RecordedResponse,
-    TurnId,
+    AmbiguousPolicy, EffectSlot, Generation, OpenedTurn, PlotError, PlotStore, TurnId,
 };
-use lenticel_http::{Destination, DestinationError, Destinations, NonceField, TurnEffects};
-use lenticel_ws::discord::{LinkError, Stopped as SessionStopped};
+use lenticel_http::{Destination, DestinationError, Destinations, TurnEffects};
+use lenticel_ws::discord::LinkError;
 use tokio::time::sleep;
 
 use crate::control::Seed;
+use crate::death::Death;
+use crate::discord::Discord;
 use crate::guest::{Guest, Program};
-use crate::life::{Death, Life};
+use crate::life::live;
+use crate::line::Source;
 use crate::path::Service;
-use crate::source::Source;
 
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
@@ -40,13 +41,25 @@ pub(crate) enum Requests {
     Held,
 }
 
-/// A Discord bot and the limits it runs under.
-#[derive(Clone)]
-pub struct DiscordWorker {
+/// Where the events of a worker come from.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum Platform {
+    /// A bot on Discord.
+    Discord(Discord),
+}
+
+impl From<Discord> for Platform {
+    fn from(discord: Discord) -> Self {
+        Self::Discord(discord)
+    }
+}
+
+/// A program, the service whose events it handles, and the limits it runs under.
+#[derive(Debug, Clone)]
+pub struct Worker {
     program: Program,
-    token: String,
-    gateway_url: String,
-    api_url: String,
+    platform: Platform,
     services: Destinations,
     policy: AmbiguousPolicy,
     max_attempts: u32,
@@ -55,19 +68,17 @@ pub struct DiscordWorker {
     hold_timeout: Duration,
 }
 
-impl DiscordWorker {
-    /// `program` as the bot with `token`, which the program itself never sees.
+impl Worker {
+    /// `program` as the one that handles the events of `platform`.
     ///
     /// By default a request that may or may not have been sent stops the
     /// runner, an event is tried 5 times, and a turn may be silent for 5 minutes,
     /// or for 30 seconds if it does not repeat what an earlier attempt sent.
     #[must_use]
-    pub fn new(program: Program, token: impl Into<String>) -> Self {
+    pub fn new(program: Program, platform: impl Into<Platform>) -> Self {
         Self {
             program,
-            token: token.into(),
-            gateway_url: "wss://gateway.discord.gg".to_owned(),
-            api_url: "https://discord.com".to_owned(),
+            platform: platform.into(),
             services: Destinations::new(),
             policy: AmbiguousPolicy::Halt,
             max_attempts: 5,
@@ -77,17 +88,9 @@ impl DiscordWorker {
         }
     }
 
-    /// Uses another Discord, such as one for tests.
-    #[must_use]
-    pub fn at(mut self, gateway_url: impl Into<String>, api_url: impl Into<String>) -> Self {
-        self.gateway_url = gateway_url.into();
-        self.api_url = api_url.into();
-        self
-    }
-
     /// What to do about a request that may or may not have been sent.
     ///
-    /// Messages to a channel carry a nonce by which Discord recognizes a second
+    /// Messages to a Discord channel carry a nonce by which Discord recognizes a second
     /// one for a few minutes, so sending those again is safe if the runner is
     /// back by then. Other requests, such as reactions or edits, have none.
     /// The nonce replaces the program's own.
@@ -132,20 +135,19 @@ impl DiscordWorker {
 
     /// Without these the program can do nothing.
     pub(crate) fn needed(&self) -> Result<Vec<Service>, Stopped> {
-        let at = |url: &String| {
+        let at = |url: &str| {
             Service::at(url).ok_or_else(|| Stopped::Unusable(format!("not a URL: {url}")))
         };
-        [&self.gateway_url, &self.api_url]
-            .into_iter()
-            .map(at)
-            .collect()
+        match &self.platform {
+            Platform::Discord(discord) => discord.urls().into_iter().map(at).collect(),
+        }
     }
 
     pub(crate) fn start(&self, ports: Vec<(&str, String)>) -> std::io::Result<Guest> {
         self.program.start(ports)
     }
 
-    /// Sends the program's requests for `host` to `service`, and records them like those to Discord.
+    /// Sends the program's requests for `host` to `service`, and records them like those to the platform.
     ///
     /// For services whose answers shape what the program does, such as an API of
     /// a language model. Requests to any other host leave the program directly,
@@ -156,23 +158,11 @@ impl DiscordWorker {
         self
     }
 
-    /// Discord's API, except for the address of the Gateway: asking for that
-    /// each time the program starts would tell nothing new.
-    pub(crate) fn destinations(&self, gateway: &str) -> Result<Destinations, DestinationError> {
-        let body = serde_json::json!({
-            "url": gateway,
-            "shards": 1,
-            "session_start_limit": {
-                "total": 1000, "remaining": 1000, "reset_after": 0, "max_concurrency": 1,
-            },
-        });
-        let json = ("content-type".to_owned(), b"application/json".to_vec());
-        let answer = RecordedResponse::new(200, vec![json], body.to_string().into_bytes());
-        let discord = Destination::new(&self.api_url)?
-            .with_header("authorization", &format!("Bot {}", self.token))?
-            .with_answer("/api/v10/gateway/bot", answer)
-            .with_nonce(NonceField::new("/messages", "nonce").switched_on_by("enforce_nonce"));
-        Ok(self.services.clone().with("discord.com", discord))
+    /// Every service whose requests are recorded.
+    pub(crate) fn destinations(&self) -> Result<Destinations, DestinationError> {
+        match &self.platform {
+            Platform::Discord(discord) => discord.add_to(self.services.clone()),
+        }
     }
 
     /// Starts tracking the requests of a turn, unless its event failed too often.
@@ -188,7 +178,9 @@ impl DiscordWorker {
 
     /// What the program draws random values from while it handles `event`.
     pub(crate) fn seed(&self, event: &str) -> Seed {
-        Seed::of(&self.token, event.as_bytes())
+        match &self.platform {
+            Platform::Discord(discord) => Seed::of(discord.token(), event.as_bytes()),
+        }
     }
 
     /// How long an open turn may be silent.
@@ -200,16 +192,6 @@ impl DiscordWorker {
     }
 }
 
-impl fmt::Debug for DiscordWorker {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DiscordWorker")
-            .field("program", &self.program)
-            .field("gateway_url", &self.gateway_url)
-            .field("api_url", &self.api_url)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Why [`run`] returned. The program is dead in every case.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,8 +200,8 @@ pub enum Stopped {
     Asked,
     /// Another runner owns the Plot now.
     Superseded,
-    /// Discord refuses the bot, with this close code.
-    Refused(u16),
+    /// The platform refuses the program, such as for a wrong token.
+    Refused(String),
     /// The event of this turn failed too often. An operator has to skip it.
     Quarantined(TurnId),
     /// This request may or may not have been sent, and the policy is to stop.
@@ -235,7 +217,7 @@ impl fmt::Display for Stopped {
         match self {
             Self::Asked => f.write_str("the runner was asked to stop"),
             Self::Superseded => f.write_str("another runner owns the Plot now"),
-            Self::Refused(code) => write!(f, "Discord refuses the bot (close code {code})"),
+            Self::Refused(why) => write!(f, "the platform refuses the program: {why}"),
             Self::Quarantined(turn) => write!(f, "the event of {turn} failed too often"),
             Self::Ambiguous(slot) => write!(f, "it is unknown whether this was sent: {slot}"),
             Self::Plot(error) => write!(f, "cannot claim the Plot: {error}"),
@@ -258,19 +240,10 @@ impl From<LinkError> for Stopped {
     }
 }
 
-impl From<Option<SessionStopped>> for Stopped {
-    fn from(stopped: Option<SessionStopped>) -> Self {
-        match stopped {
-            Some(SessionStopped::Refused { code }) => Self::Refused(code),
-            Some(_) | None => Self::Unusable("the Discord session ended".to_owned()),
-        }
-    }
-}
-
 /// Runs `worker` until something needs an operator.
 ///
 /// Calls to `store` block, so it should answer quickly.
-pub async fn run(store: &mut impl PlotStore, worker: &DiscordWorker) -> Stopped {
+pub async fn run(store: &mut impl PlotStore, worker: &Worker) -> Stopped {
     run_until(store, worker, &mut pending()).await
 }
 
@@ -278,10 +251,20 @@ pub async fn run(store: &mut impl PlotStore, worker: &DiscordWorker) -> Stopped 
 /// the next runner need not send those again.
 pub(crate) async fn run_until(
     store: &mut impl PlotStore,
-    worker: &DiscordWorker,
+    worker: &Worker,
     asked: &mut (impl Future<Output = ()> + Unpin),
 ) -> Stopped {
-    let mut source = Source::new(worker.token.clone(), worker.gateway_url.clone());
+    match &worker.platform {
+        Platform::Discord(discord) => attend(store, worker, &mut discord.source(), asked).await,
+    }
+}
+
+async fn attend(
+    store: &mut impl PlotStore,
+    worker: &Worker,
+    source: &mut impl Source,
+    asked: &mut (impl Future<Output = ()> + Unpin),
+) -> Stopped {
     let mut pause = FIRST_PAUSE;
     loop {
         let snapshot = match store.claim() {
@@ -289,9 +272,7 @@ pub(crate) async fn run_until(
             Err(error) => return Stopped::Plot(error),
         };
         let before = snapshot.input_pos();
-        let (position, death) = Life::new(worker, snapshot)
-            .run(store, &mut source, asked)
-            .await;
+        let (position, death) = live(worker, &snapshot, store, source, asked).await;
         match death {
             Death::Final(stopped) => return stopped,
             Death::Restart(reason) => tracing::warn!(%reason, "starting the program again"),
