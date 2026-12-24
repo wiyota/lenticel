@@ -1,7 +1,8 @@
 //! Reference in-memory [`PlotStore`] implementation for unit tests and falsification harnesses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::board::{Board, BoardError, Offer, Offers};
 use crate::draft::{DraftArithError, KeyExpiry, WriteOp, WriteOpRef, parse_decimal_i64};
 use crate::effect::{EffectSlot, IntentOutcome, RecordedOutcome};
 use crate::fence::{Generation, InputPos, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
@@ -27,6 +28,7 @@ struct StoredValue {
 pub struct MemoryPlot {
     state: PlotState,
     data: BTreeMap<Vec<u8>, StoredValue>,
+    offers: Offers,
 }
 
 impl MemoryPlot {
@@ -73,6 +75,36 @@ impl MemoryPlot {
                 expiry,
             },
         );
+    }
+}
+
+impl Board for MemoryPlot {
+    fn known(&mut self, digests: &[[u8; 32]]) -> Result<BTreeSet<[u8; 32]>, BoardError> {
+        let known = digests.iter().filter(|digest| self.state.knows(digest));
+        Ok(known.copied().collect())
+    }
+
+    fn leave(&mut self, offer: &Offer) -> Result<(), BoardError> {
+        self.offers.leave(offer);
+        Ok(())
+    }
+
+    fn offers(&mut self) -> Result<Vec<Offer>, BoardError> {
+        Ok(self.offers.all())
+    }
+
+    fn remove(&mut self, digest: &[u8; 32]) -> Result<(), BoardError> {
+        self.offers.remove(digest);
+        Ok(())
+    }
+
+    fn post(&mut self, notice: &[u8]) -> Result<(), BoardError> {
+        self.offers.post(notice);
+        Ok(())
+    }
+
+    fn notice(&mut self) -> Result<Option<Vec<u8>>, BoardError> {
+        Ok(self.offers.notice())
     }
 }
 

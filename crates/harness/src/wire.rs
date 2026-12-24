@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 
 use lenticel_core::{
     Arrival, CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, FencedCommand,
-    Generation, InputPos, PlotError, RecordedOutcome, SessionBootstrap, TurnId, TurnOrigin,
+    Generation, InputPos, Offer, PlotError, RecordedOutcome, SessionBootstrap, TurnId, TurnOrigin,
     TurnTrigger, UpstreamCursor,
 };
 use serde::de::DeserializeOwned;
@@ -73,6 +73,19 @@ pub(crate) enum Request {
         generation: Generation,
         command: FencedCommand,
     },
+    /// A call of [`lenticel_core::Board`] instead.
+    Board(BoardRequest),
+}
+
+/// One [`lenticel_core::Board`] call.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum BoardRequest {
+    Known(Vec<[u8; 32]>),
+    Leave(Offer),
+    Offers,
+    Remove([u8; 32]),
+    Post(Vec<u8>),
+    Notice,
 }
 
 /// Ends of a [`lenticel_core::CursorAdvance`], which the daemon validates again.

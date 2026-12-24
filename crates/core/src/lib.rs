@@ -9,6 +9,7 @@
 //! `(draft, expected_pos -> next_pos, TurnOrigin)` atomically through
 //! [`PlotStore`].
 
+mod board;
 mod draft;
 mod effect;
 mod fence;
@@ -20,6 +21,7 @@ mod plot;
 mod state;
 mod turn;
 
+pub use board::{Board, BoardError, MOST_OFFERS, Offer};
 pub use draft::{Draft, DraftArithError, DraftEntry, KeyExpiry, WriteOp, WriteOpRef};
 pub use effect::{
     AmbiguousPolicy, EffectKey, EffectOccurrence, EffectRecord, EffectSlot, FailureKind,

@@ -5,10 +5,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use lenticel_core::{MemoryPlot, PlotError, PlotStore, TurnCommit};
+use lenticel_core::{Board as _, BoardError, MemoryPlot, PlotError, PlotStore, TurnCommit};
 use serde::Serialize;
 
-use crate::wire::{Request, receive, send};
+use crate::wire::{BoardRequest, Request, receive, send};
 
 /// Serves `store` to every connection on `listener`, one thread each.
 ///
@@ -113,6 +113,32 @@ fn answer(stream: &UnixStream, plot: &Mutex<MemoryPlot>, request: Request) -> io
         } => reply(stream, plot, |store| {
             store.execute_fenced(generation, &command)
         }),
+        Request::Board(request) => answer_board(stream, plot, request),
+    }
+}
+
+fn answer_board(
+    stream: &UnixStream,
+    plot: &Mutex<MemoryPlot>,
+    request: BoardRequest,
+) -> io::Result<()> {
+    // The client turns errors back, so that both kinds of calls have the same answers.
+    let failed = |error: BoardError| PlotError::Backend(error.to_string());
+    match request {
+        BoardRequest::Known(digests) => {
+            reply(stream, plot, |board| board.known(&digests).map_err(failed))
+        }
+        BoardRequest::Leave(offer) => {
+            reply(stream, plot, |board| board.leave(&offer).map_err(failed))
+        }
+        BoardRequest::Offers => reply(stream, plot, |board| board.offers().map_err(failed)),
+        BoardRequest::Remove(digest) => {
+            reply(stream, plot, |board| board.remove(&digest).map_err(failed))
+        }
+        BoardRequest::Post(notice) => {
+            reply(stream, plot, |board| board.post(&notice).map_err(failed))
+        }
+        BoardRequest::Notice => reply(stream, plot, |board| board.notice().map_err(failed)),
     }
 }
 

@@ -292,6 +292,12 @@ impl PlotState {
         Ok(())
     }
 
+    /// Whether an event that arrived as [`Arrival::Named`] is recognized by `digest`.
+    #[must_use]
+    pub fn knows(&self, digest: &[u8; 32]) -> bool {
+        self.known.contains(digest)
+    }
+
     /// Keeps what upstream sent; see [`PlotStore::receive`](crate::PlotStore::receive).
     ///
     /// # Errors

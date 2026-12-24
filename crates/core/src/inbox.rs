@@ -56,6 +56,12 @@ impl Identity {
         }
     }
 
+    /// When it arrived, in milliseconds since 1970.
+    #[must_use]
+    pub const fn arrived_ms(&self) -> u64 {
+        self.arrived_ms
+    }
+
     /// What the Plot has to remember.
     #[must_use]
     pub const fn known(self) -> KnownEvent {
@@ -212,6 +218,10 @@ impl Known {
     fn insert(&mut self, event: KnownEvent) {
         let _former = self.until.insert(event.digest, event.until_ms);
         let _is_new = self.by_time.insert(event);
+    }
+
+    pub(crate) fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.until.contains_key(digest)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &KnownEvent> {
