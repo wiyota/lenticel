@@ -18,6 +18,7 @@ const MOST = 3;
 /** How long the chat drops what it was just told. */
 const SAME = 30_000;
 export const CHAT = 'channel.chat.message';
+const UPDATE = 'channel.update';
 export const REDEMPTION = 'channel.channel_points_custom_reward_redemption.add';
 
 const user = (as, id, login) => ({ [`${as}user_id`]: id, [`${as}user_login`]: login, [`${as}user_name`]: login });
@@ -34,6 +35,7 @@ export class Twitch {
   #tokens = new Set();
   #sessions = new Set();
   #recent = new Map();
+  #title = 'Trial';
   messages = [];
   redemptions = [];
   counts = { refused: 0, sessions: 0, cut: 0, moved: 0, heardByNobody: 0, tooMany: 0, sameDropped: 0, talkedBack: 0 };
@@ -151,7 +153,9 @@ export class Twitch {
     const token = request.headers.authorization?.split(' ')[1];
     await sleep(LATENCY);
     let answer;
-    if (url.pathname === '/oauth2/token') {
+    if (url.pathname === '/oauth2/device') {
+      answer = [200, { device_code: 'device', user_code: 'ABCD', verification_uri: `${this.url}/activate`, expires_in: 1800, interval: 1 }];
+    } else if (url.pathname === '/oauth2/token') {
       const form = new URLSearchParams(text || url.search);
       answer = this.#token(Object.fromEntries(form));
     } else if (!this.#tokens.has(token) || (url.pathname.startsWith('/helix/') && request.headers['client-id'] !== APP.id)) {
@@ -166,10 +170,13 @@ export class Twitch {
       'content-type': 'application/json',
       'ratelimit-limit': 800, 'ratelimit-remaining': 700, 'ratelimit-reset': Math.floor(Date.now() / 1000) + 30,
     });
-    response.end(JSON.stringify(body));
+    response.end(body && JSON.stringify(body));
   }
 
-  #token({ client_id, client_secret, grant_type, refresh_token }) {
+  #token({ client_id, client_secret, grant_type, refresh_token, device_code }) {
+    // The user allows everything at once.
+    if (device_code) refresh_token = APP.refresh;
+    if (device_code) grant_type = 'refresh_token';
     if (client_id !== APP.id || client_secret !== APP.secret || grant_type !== 'refresh_token' || refresh_token !== APP.refresh) {
       return [400, { status: 400, message: 'Invalid refresh token' }];
     }
@@ -192,6 +199,12 @@ export class Twitch {
             description: '', profile_image_url: '', offline_image_url: '', created_at: '2026-01-01T00:00:00Z',
           }],
         }];
+      case 'GET /helix/channels':
+        return [200, { data: [{ title: this.#title }] }];
+      case 'PATCH /helix/channels':
+        this.#title = body.title;
+        this.#tell(UPDATE, { ...CHANNEL, title: body.title, language: 'en', category_id: '', category_name: '', content_classification_labels: [] });
+        return [204];
       case 'POST /helix/eventsub/subscriptions':
         return this.#subscribe(body);
       case 'POST /helix/chat/messages': {
