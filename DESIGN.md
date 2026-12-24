@@ -116,6 +116,31 @@ The preload cannot find the work of such a turn as it does for a connection that
 
 **Results at a simulated Telegram (2026-12-24, [`trials/telegram`](trials/telegram)):** unmodified bots on grammY and python-telegram-bot lost none of 360 messages in 36 kills and freezes. Three were answered twice: Telegram has nothing by which to recognize a message that is sent again, so one that was on its way when the runner died may arrive twice under `RetrySend`.
 
+#### Upstreams That Never Send an Event Again (Design, Not Built)
+
+Some upstreams send an event once, to whoever is connected. [Twitch](https://dev.twitch.tv/docs/eventsub/handling-websocket-events/) says of EventSub over WebSocket that "there is no replay of events that are lost". IRC and many streams of events are alike. The runner outlives the program, so a crash of the program costs nothing here either. But while no runner is connected, events are gone, and a takeover takes seconds.
+
+So **every runner listens, also those that wait for the lease**:
+
+1. The owner of the Plot keeps what it hears with `receive`, as `Arrival::Named`.
+2. Any other listener holds what it hears in memory. After a short grace it reads which of these names the Plot knows. It drops those, and leaves what is missing in the store next to the Plot, as an *offer*. Only the owner writes the Plot, under its generation, so nothing about fencing changes.
+3. The owner reads the offers when it starts and then about once a second, and keeps them like its own events. A new owner first keeps what it holds itself.
+4. An event is too old some time after it *arrived at its listener*. Nobody keeps it then, and the Plot may forget its name. Without this rule a listener that was frozen for longer than the Plot remembers names would offer an event that was already handled.
+
+An event is lost only if every runner that heard it dies before it is offered, or if none heard it. One rule covers a dead owner, a frozen one, and one whose connection alone broke. While all is well a listener costs one connection and a small read now and then, and no write. [`specs/listeners.qnt`](specs/listeners.qnt) checks this, and finds the duplicate if rule 4 is left out.
+
+The parts are not new. Two copies of a stream that are merged by name are the *active standby* of stream processing ([survey](https://link.springer.com/article/10.1007/s00778-023-00819-8), section 5.4), here with one program instead of two. Holding an event in memory at several places until the one that orders them has made it durable is what the witnesses of [CURP](https://arxiv.org/pdf/1710.09921) do; there too, names filter what is replayed twice.
+
+What each upstream has to give:
+
+- **A name that is the same on every connection.** A chat message has one. For an event without, its content is the name if it has the time in it. Two equal events without a time cannot be told from one that came twice, so they need a single way in.
+- **More than one connection at a time.** Twitch allows three per user. A bot on IRC would need a nickname for each, or a bouncer.
+- **History, where there is one,** is one more listener: what it returns after a gap has the same names and takes the same way.
+
+Order is that of keeping: an event that comes from an offer is handled after later ones that the owner heard itself.
+
+Twitch also has [conduits](https://dev.twitch.tv/docs/eventsub/handling-conduit-events/), which send each event to one of several connections, and once more to another if that one is known to be gone. That needs no names, but loses what is sent to a dead runner until Twitch notices.
+
 An upstream that does hold its events until they are acknowledged can skip `receive` and go straight to `open_turn`. For its events, the rules about redelivery below apply.
 
 For events that are not kept, a new epoch is saved **between** turns. While the current generation is running such a turn, `save_session_bootstrap` refuses a new `session_epoch` (`TurnStillOpen`), because that turn could no longer commit and its event would not return. The runner lets the turn finish first; if it cannot finish, the runner kills the container and claims again, and the interrupted turn is then abandoned with its epoch.
