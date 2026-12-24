@@ -30,7 +30,7 @@ pub use fence::{
     Generation, GenerationOverflow, InputPos, ResumePoint, SessionBootstrap, TurnId, TurnOrigin,
     TurnOverflow, UpstreamCursor,
 };
-pub use inbox::{Arrival, ReceivedEvent, Reception};
+pub use inbox::{Arrival, Identity, KnownEvent, Receipt, ReceivedEvent, Reception};
 pub use lease::{Held, Holder, Lease, LeaseError, MemoryLease};
 pub use memory::MemoryPlot;
 pub use moment::without_now;

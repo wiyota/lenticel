@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lenticel_core::{
     Arrival, CursorAdvance, EffectSlot, FencedCommand, FencedReply, Generation, InputPos,
-    IntentOutcome, OpenedTurn, PlotError, PlotSnapshot, PlotStore, RecordedOutcome,
+    IntentOutcome, OpenedTurn, PlotError, PlotSnapshot, PlotStore, Reception, RecordedOutcome,
     SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use lenticel_tls::public_authorities;
@@ -111,7 +111,11 @@ impl<P: PlotStore> PlotStore for RedisPort<P> {
         self.plot.save_session_bootstrap(generation, bootstrap)
     }
 
-    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError> {
+    fn receive(
+        &mut self,
+        generation: Generation,
+        arrival: &Arrival,
+    ) -> Result<Reception, PlotError> {
         self.plot.receive(generation, arrival)
     }
 

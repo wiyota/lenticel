@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 
 use lenticel_core::{
     Arrival, CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, FailureKind,
-    FencedCommand, Generation, InputPos, KeyExpiry, MemoryPlot, PlotStore, ReceivedEvent,
+    FencedCommand, Generation, Identity, InputPos, KeyExpiry, MemoryPlot, PlotStore, ReceivedEvent,
     RecordedOutcome, RecordedResponse, SessionBootstrap, TurnCommit, TurnId, TurnOrigin,
     TurnTrigger, UpstreamCursor, WriteOp,
 };
@@ -46,6 +46,8 @@ pub enum Call {
     Session(u8, u8),
     /// [`PlotStore::receive`] of an event with a payload, or of one passed over.
     Receive(u8, u8, Option<u8>),
+    /// [`PlotStore::receive`] of an event with a name, which arrived at this time.
+    Named(u8, u8, u8, u8),
     /// [`PlotStore::advance_level0_cursor`] to an event.
     Level0(u8, u8),
     /// [`PlotStore::read`] of a key.
@@ -84,6 +86,8 @@ pub fn calls() -> impl Strategy<Value = Call> {
         2 => (1..3_u8, Just(0_u8)).prop_map(|(e, c)| Call::Session(e, c)),
         4 => (1..3_u8, small.clone(), prop::option::weighted(0.8, any::<u8>()))
             .prop_map(|(e, c, p)| Call::Receive(e, c, p)),
+        3 => (1..3_u8, small.clone(), small.clone(), 0..8_u8)
+            .prop_map(|(e, c, name, time)| Call::Named(e, c, name, time)),
         1 => (1..3_u8, small.clone()).prop_map(|(e, c)| Call::Level0(e, c)),
         1 => small.clone().prop_map(Call::Read),
         4 => small.clone().prop_map(Call::Intent),
@@ -154,6 +158,12 @@ impl Caller {
                     None => Arrival::Passed(at),
                 };
                 format!("{:?}", plot.receive(g, &arrival))
+            }
+            Call::Named(epoch, at, name, time) => {
+                let event = ReceivedEvent::new(cursor((*epoch, *at)), vec![*name]);
+                let time = u64::from(*time);
+                let identity = Identity::new([*name; 32], time, time.saturating_add(3));
+                format!("{:?}", plot.receive(g, &Arrival::Named(event, identity)))
             }
             Call::Level0(epoch, at) => {
                 let to = cursor((*epoch, *at));

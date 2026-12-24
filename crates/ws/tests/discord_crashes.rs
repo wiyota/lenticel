@@ -226,7 +226,7 @@ impl Runner {
     }
 
     fn keep(&mut self, arrival: &Arrival, plot: &mut MemoryPlot) {
-        plot.receive(self.generation, arrival).expect("keep");
+        let _reception = plot.receive(self.generation, arrival).expect("keep");
         self.link.kept(arrival.cursor()).expect("a sequence number");
     }
 

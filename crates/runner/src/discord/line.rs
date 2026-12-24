@@ -1,6 +1,6 @@
 //! The program's Gateway connection and the session behind it.
 
-use lenticel_core::PlotSnapshot;
+use lenticel_core::{PlotSnapshot, Reception};
 use lenticel_ws::discord::{GuestConnection, GuestEvent, GuestListener, Notice};
 use tokio::net::TcpListener;
 
@@ -275,7 +275,7 @@ impl Line for DiscordLine<'_> {
         self.start_session()
     }
 
-    fn written(&mut self, write: Write) -> Result<(), Death> {
+    fn written(&mut self, write: Write, _reception: Reception) -> Result<(), Death> {
         match write {
             Write::Session(bootstrap) => {
                 let is_new = matches!(self.source.saved_as(bootstrap), SessionChange::New);
