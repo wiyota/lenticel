@@ -4,8 +4,8 @@
 // answered at once.
 import bolt from '@slack/bolt';
 
-// Lenticel puts the real tokens in.
-const app = new bolt.App({ token: 'xoxb-placeholder', appToken: 'xapp-placeholder', socketMode: true });
+// Lenticel puts the real tokens in. The trial writes its messages with the token of this app too.
+const app = new bolt.App({ token: 'xoxb-placeholder', appToken: 'xapp-placeholder', socketMode: true, ignoreSelf: false });
 
 app.message(/^trial (\d+)$/, async ({ context, message, client }) => {
   const number = context.matches[1];
