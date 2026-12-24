@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 /// One runner that may hold a [`Lease`], told from all others by a random number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Holder(NonZeroU64);
 
 impl Holder {
@@ -30,6 +31,7 @@ impl Holder {
 /// Who holds a [`Lease`] after a call.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Held {
     /// The caller, for the term it asked for.
     ByCaller,

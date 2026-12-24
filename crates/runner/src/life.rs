@@ -237,8 +237,13 @@ impl Life<'_> {
         ports: &mut Ports<impl Line>,
         store: &mut impl PlotStore,
     ) -> Result<(), Death> {
-        let is_ready = ports.line.is_ready() && ports.control.is_connected();
-        while is_ready && self.running.is_none() && self.inbox.next().is_some() {
+        while ports.control.is_connected()
+            && self.running.is_none()
+            && self
+                .inbox
+                .next()
+                .is_some_and(|event| ports.line.is_ready(event))
+        {
             self.try_next(ports, store).await?;
         }
         Ok(())

@@ -873,6 +873,7 @@ name = "lenticel-runner"
 version = "0.0.1"
 dependencies = [
  "futures-util",
+ "jiff",
  "lenticel-core",
  "lenticel-http",
  "lenticel-ws",
@@ -913,6 +914,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "url",
 ]
 
 [[package]]

@@ -36,10 +36,11 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   `ReplayDecision`, `FencedCommand`, `TurnCommit`, `PlotStore`) and the
   reference in-memory `MemoryPlot`.
 - [`crates/ws`](crates/ws): Connection port. Keeps a session with Discord or a
-  connection to Slack, and serves the container a local one in its place. Asks Telegram for updates.
+  connection to Slack or Twitch, and serves the container a local one in its place. Asks Telegram
+  for updates.
 - [`crates/http`](crates/http): Effect port. Sends the container's requests to one service,
   and answers a rerun from the journal instead of sending them again.
-- [`crates/runner`](crates/runner): Runs one Discord bot, Slack app or Telegram bot as a child
+- [`crates/runner`](crates/runner): Runs one Discord bot, Slack app, Telegram or Twitch bot as a child
   process: one turn at a time, committed with its position, started again when it dies.
 - [`hooks/node`](hooks/node): Preload for Node.js programs. Points their connections at
   Lenticel and tells when a turn is over.
@@ -58,6 +59,8 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
 - [`trials/slack`](trials/slack): The same with an app on Slack's own library, at a simulated Slack.
 - [`trials/telegram`](trials/telegram): The same with bots on grammY and python-telegram-bot, at a
   simulated Telegram.
+- [`trials/twitch`](trials/twitch): The same with bots on Twurple and TwitchIO, at a simulated
+  Twitch, and with several runners that all listen.
 - [`specs/lenticel.qnt`](specs/lenticel.qnt): Formal Quint specification of
   generation fencing, mid-turn effect journaling, and end-of-turn atomic commit,
   paired with [`specs/lenticel_test.qnt`](specs/lenticel_test.qnt).

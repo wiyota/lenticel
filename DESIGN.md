@@ -116,7 +116,7 @@ The preload cannot find the work of such a turn as it does for a connection that
 
 **Results at a simulated Telegram (2026-12-24, [`trials/telegram`](trials/telegram)):** unmodified bots on grammY and python-telegram-bot lost none of 360 messages in 36 kills and freezes. Three were answered twice: Telegram has nothing by which to recognize a message that is sent again, so one that was on its way when the runner died may arrive twice under `RetrySend`.
 
-#### Upstreams That Never Send an Event Again (Design, Not Built)
+#### Upstreams That Never Send an Event Again
 
 Some upstreams send an event once, to whoever is connected. [Twitch](https://dev.twitch.tv/docs/eventsub/handling-websocket-events/) says of EventSub over WebSocket that "there is no replay of events that are lost". IRC and many streams of events are alike. The runner outlives the program, so a crash of the program costs nothing here either. But while no runner is connected, events are gone, and a takeover takes seconds.
 
@@ -133,13 +133,25 @@ The parts are not new. Two copies of a stream that are merged by name are the *a
 
 What each upstream has to give:
 
-- **A name that is the same on every connection.** A chat message has one. For an event without, its content is the name if it has the time in it. Two equal events without a time cannot be told from one that came twice, so they need a single way in.
+- **A name that is the same on every connection.** A chat message has one. For an event without, its content is the name, and if the same comes again within a minute, also how often it came. Listeners count alike unless one began in between; then one of two equal events may be lost or handled twice.
 - **More than one connection at a time.** Twitch allows three per user. A bot on IRC would need a nickname for each, or a bouncer.
 - **History, where there is one,** is one more listener: what it returns after a gap has the same names and takes the same way.
 
 Order is that of keeping: an event that comes from an offer is handled after later ones that the owner heard itself.
 
 Twitch also has [conduits](https://dev.twitch.tv/docs/eventsub/handling-conduit-events/), which send each event to one of several connections, and once more to another if that one is known to be gone. That needs no names, but loses what is sent to a dead runner until Twitch notices.
+
+**Twitch** ([`lenticel_runner::Twitch`](crates/runner/src/twitch.rs)):
+
+- The program has a connection of its own to the runner, or one for each user, and subscribes there. The runner subscribes at Twitch and answers with an id that stays the same over every session, so an event that waited for a new program still belongs to a subscription that the program knows. An event waits until the program has subscribed to it.
+- The owner posts what the program is subscribed to next to the Plot, and the others listen to the same.
+- A message is known for ten minutes by its id, anything else for one minute by its content. The time is Twitch's own (`message_timestamp`), which is the same for a listener that was frozen. The program sees the time of delivery there, because libraries drop events older than ten minutes.
+- The runner has the refresh token and renews the access token. The program has a placeholder, and gets it again when it asks for another.
+- Twitch drops a chat message that equals one of the last 30 seconds (`msg_duplicate`). When a message is sent again after a crash, that answer means that the first one arrived.
+- One worker acts for one user. A program with the tokens of several is not supported yet.
+- Not checked at the real Twitch yet: that all connections get the same content for an event without an id.
+
+**Results at a simulated Twitch (2026-12-24, [`trials/twitch`](trials/twitch)):** with three runners, unmodified bots on Twurple and TwitchIO handled 360 of 360 events exactly once in 40 kills and freezes, while connections were cut or moved. With a single runner, five of 120 were lost while it was replaced.
 
 An upstream that does hold its events until they are acknowledged can skip `receive` and go straight to `open_turn`. For its events, the rules about redelivery below apply.
 

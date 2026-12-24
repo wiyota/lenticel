@@ -34,7 +34,7 @@ impl Text {
 
 impl DoneBefore {
     /// An answer to a request whose path ends with `path_end`: a JSON object in which `field` is
-    /// `value`.
+    /// `value`. If that starts with a slash, it is a JSON Pointer (RFC 6901).
     #[must_use]
     pub fn new(
         path_end: impl Into<String>,
@@ -68,7 +68,12 @@ impl DoneBefore {
             && response(outcome)
                 .and_then(|response| serde_json::from_slice::<Value>(response.body()).ok())
                 .is_some_and(|answer| {
-                    let said = answer.get(&self.field).and_then(Value::as_str);
+                    let said = if self.field.starts_with('/') {
+                        answer.pointer(&self.field)
+                    } else {
+                        answer.get(&self.field)
+                    };
+                    let said = said.and_then(Value::as_str);
                     said.is_some_and(|said| self.text.is(said))
                 })
     }
@@ -98,6 +103,9 @@ mod tests {
         for other in [r#"{"error":"other"}"#, r#"{"ok":true}"#, "already"] {
             assert!(!done.is_said_by("/api/add", &says(other)), "{other}");
         }
+        let inner = DoneBefore::new("/add", "/data/0/code", "again");
+        assert!(inner.is_said_by("/api/add", &says(r#"{"data":[{"code":"again"}]}"#)));
+        assert!(!inner.is_said_by("/api/add", &already));
         let start = DoneBefore::starting("/add", "error", "alr");
         assert!(start.is_said_by("/api/add", &already));
         assert!(!start.is_said_by("/api/add", &says(r#"{"error":"not already"}"#)));

@@ -9,7 +9,7 @@
 //! that one dies or no longer reaches the platform that sends the events.
 //!
 //! The program runs as a child process here; putting it into a container is
-//! still to come. Events come from Discord, Slack or Telegram.
+//! still to come. Events come from Discord, Slack, Telegram or Twitch.
 
 mod control;
 mod death;
@@ -21,14 +21,18 @@ mod keep;
 mod life;
 mod line;
 mod path;
+mod place;
 mod slack;
 mod telegram;
+mod twitch;
 mod worker;
 
 pub use discord::Discord;
 pub use guest::Program;
 pub use hooks::Hooks;
 pub use keep::keep;
+pub use lenticel_ws::twitch::Credentials as TwitchCredentials;
 pub use slack::Slack;
 pub use telegram::Telegram;
+pub use twitch::Twitch;
 pub use worker::{FailedEvent, Platform, Stopped, Worker, run};

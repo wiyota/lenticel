@@ -42,6 +42,9 @@ pub async fn keep(
         Ok(services) => services,
         Err(stopped) => return stopped,
     };
+    if let Err(stopped) = worker.listen() {
+        return stopped;
+    }
     let (told, path) = watch::channel(Path::Doubtful);
     tokio::select! {
         stopped = hold(store, worker, Tenure::start(lease, term, path), term, asked) => stopped,

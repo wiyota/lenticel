@@ -1,0 +1,15 @@
+{
+  "name": "lenticel-twitch-trial",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Kills a bot on a simulated Twitch again and again, and counts its answers.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "@twurple/api": "8.2.0",
+    "@twurple/auth": "8.2.0",
+    "@twurple/eventsub-ws": "8.2.0",
+    "ws": "8.23.4"
+  }
+}

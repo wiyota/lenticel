@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lenticel_core::{Arrival, Identity, PlotSnapshot, ReceivedEvent, Reception, UpstreamCursor};
+use lenticel_core::{Arrival, Identity, PlotSnapshot, ReceivedEvent, Reception};
 use lenticel_ws::slack::{Envelope, Expects, Reply, Stopped as Ended, Upstream};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
@@ -11,12 +11,11 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
 use crate::inbox::Room;
+use crate::place::Place;
 use crate::worker::Stopped;
 
 /// Envelopes and replies on their way between the connection and the runner.
 const WAITING: usize = 64;
-/// Slack has no sessions, so all of its events are of one.
-const EPOCH: u64 = 1;
 /// How long Slack may send an event again. It gives an event up after two hours at the latest.
 const RESENT: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long the program has to answer a command. Slack waits 3 seconds, on its own clock.
@@ -44,7 +43,7 @@ pub(crate) struct SlackSource {
     session: Option<Session>,
     unsettled: Option<Fresh>,
     /// The place of the last event that the Plot has. The runner counts them itself.
-    last: u64,
+    last: Place,
     /// The kept envelopes that the program may still answer, and until when.
     unanswered: BTreeMap<String, Instant>,
 }
@@ -55,20 +54,14 @@ impl SlackSource {
             upstream: Upstream::new(api_url, app_token),
             session: None,
             unsettled: None,
-            last: 0,
+            last: Place::default(),
             unanswered: BTreeMap::new(),
         }
     }
 
     /// Goes on after the last event in `snapshot`.
     pub(super) fn load(&mut self, snapshot: &PlotSnapshot) -> Result<(), Stopped> {
-        self.last = match snapshot.upstream_cursor() {
-            None => 0,
-            Some(cursor) => cursor.cursor().try_into().map_or_else(
-                |_| Err(Stopped::Unusable("the Plot is not one of Slack".to_owned())),
-                |place| Ok(u64::from_be_bytes(place)),
-            )?,
-        };
+        self.last = Place::of(snapshot)?;
         Ok(())
     }
 
@@ -110,7 +103,7 @@ impl SlackSource {
                 arrived: SystemTime::now(),
             })
         };
-        Ok(fresh.at(self.last.saturating_add(1)))
+        Ok(fresh.at(self.last.next()))
     }
 
     /// The Plot has the last arrival, so Slack can be told.
@@ -119,7 +112,7 @@ impl SlackSource {
             return;
         };
         if reception == Reception::New {
-            self.last = self.last.saturating_add(1);
+            self.last = self.last.next();
             if envelope.expects() == Expects::Answer
                 && let Some(until) = Instant::now().checked_add(ANSWER)
             {
@@ -169,9 +162,8 @@ impl SlackSource {
 
 impl Fresh {
     /// The event as the one at `place`.
-    fn at(&self, place: u64) -> Arrival {
-        let cursor = UpstreamCursor::new(EPOCH, place.to_be_bytes().to_vec());
-        let event = ReceivedEvent::new(cursor, self.envelope.text().as_bytes().to_vec());
+    fn at(&self, place: Place) -> Arrival {
+        let event = ReceivedEvent::new(place.cursor(), self.envelope.text().as_bytes().to_vec());
         let until = self.arrived.checked_add(RESENT).unwrap_or(self.arrived);
         let digest = Sha256::digest(self.envelope.name()).into();
         Arrival::Named(

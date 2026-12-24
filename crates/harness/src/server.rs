@@ -5,10 +5,13 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use lenticel_core::{MemoryPlot, PlotError, PlotStore, TurnCommit};
+use lenticel_core::{
+    Board as _, BoardError, Lease as _, LeaseError, MemoryLease, MemoryPlot, PlotError, PlotStore,
+    TurnCommit,
+};
 use serde::Serialize;
 
-use crate::wire::{Request, receive, send};
+use crate::wire::{BoardRequest, LeaseRequest, Request, receive, send};
 
 /// Serves `store` to every connection on `listener`, one thread each.
 ///
@@ -22,22 +25,44 @@ use crate::wire::{Request, receive, send};
 /// Returns the error that stopped `listener` from accepting connections.
 pub fn serve(listener: &UnixListener, store: MemoryPlot) -> io::Result<()> {
     let plot = Arc::new(Mutex::new(store));
+    let lease = MemoryLease::new();
     loop {
         let (stream, _) = listener.accept()?;
-        let shared = Arc::clone(&plot);
+        let (shared, held) = (Arc::clone(&plot), lease.clone());
         // A connection ends when its runner dies; that is the experiment, not a failure.
-        let _detached = thread::spawn(move || serve_connection(&stream, &shared));
+        let _detached = thread::spawn(move || serve_connection(&stream, &shared, held));
     }
 }
 
-fn serve_connection(stream: &UnixStream, plot: &Mutex<MemoryPlot>) -> io::Result<()> {
+fn serve_connection(
+    stream: &UnixStream,
+    plot: &Mutex<MemoryPlot>,
+    mut lease: MemoryLease,
+) -> io::Result<()> {
     loop {
         let request = receive(stream)?;
-        answer(stream, plot, request)?;
+        answer(stream, plot, &mut lease, request)?;
     }
 }
 
-fn answer(stream: &UnixStream, plot: &Mutex<MemoryPlot>, request: Request) -> io::Result<()> {
+fn answer_lease(
+    stream: &UnixStream,
+    lease: &mut MemoryLease,
+    request: LeaseRequest,
+) -> io::Result<()> {
+    let failed = |error: LeaseError| PlotError::Backend(error.to_string());
+    match request {
+        LeaseRequest::Hold(holder, term) => send(stream, &lease.hold(holder, term).map_err(failed)),
+        LeaseRequest::Release(holder) => send(stream, &lease.release(holder).map_err(failed)),
+    }
+}
+
+fn answer(
+    stream: &UnixStream,
+    plot: &Mutex<MemoryPlot>,
+    lease: &mut MemoryLease,
+    request: Request,
+) -> io::Result<()> {
     match request {
         Request::Claim => reply(stream, plot, PlotStore::claim),
         Request::VerifyGeneration(generation) => {
@@ -113,6 +138,33 @@ fn answer(stream: &UnixStream, plot: &Mutex<MemoryPlot>, request: Request) -> io
         } => reply(stream, plot, |store| {
             store.execute_fenced(generation, &command)
         }),
+        Request::Lease(request) => answer_lease(stream, lease, request),
+        Request::Board(request) => answer_board(stream, plot, request),
+    }
+}
+
+fn answer_board(
+    stream: &UnixStream,
+    plot: &Mutex<MemoryPlot>,
+    request: BoardRequest,
+) -> io::Result<()> {
+    // The client turns errors back, so that both kinds of calls have the same answers.
+    let failed = |error: BoardError| PlotError::Backend(error.to_string());
+    match request {
+        BoardRequest::Known(digests) => {
+            reply(stream, plot, |board| board.known(&digests).map_err(failed))
+        }
+        BoardRequest::Leave(offer) => {
+            reply(stream, plot, |board| board.leave(&offer).map_err(failed))
+        }
+        BoardRequest::Offers => reply(stream, plot, |board| board.offers().map_err(failed)),
+        BoardRequest::Remove(digest) => {
+            reply(stream, plot, |board| board.remove(&digest).map_err(failed))
+        }
+        BoardRequest::Post(notice) => {
+            reply(stream, plot, |board| board.post(&notice).map_err(failed))
+        }
+        BoardRequest::Notice => reply(stream, plot, |board| board.notice().map_err(failed)),
     }
 }
 
