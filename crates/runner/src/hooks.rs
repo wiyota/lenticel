@@ -17,6 +17,7 @@ const FILES: &[(&str, &str)] = files![
     "node/chance.cjs",
     "node/control.cjs",
     "node/origin.cjs",
+    "node/polls.cjs",
     "node/preload.cjs",
     "node/redirect.cjs",
     "node/turns.cjs",

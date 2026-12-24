@@ -12,6 +12,23 @@ HEADER = b"lenticel-turn: none\r\n"
 _START = re.compile(rb"[A-Z]+ [^\r\n]* HTTP/1\.1\r\n")
 
 
+def poll_paths(text: str):
+    """Reads "/getUpdates,/sync", the ends of the paths that a program asks for events at.
+
+    Returns whether bytes that a program sends ask for events, or None if they start no request.
+    """
+    ends = tuple(end.strip().lower().encode() for end in text.split(",") if end.strip())
+
+    def asks(data) -> bool | None:
+        start = _START.match(data)
+        if start is None:
+            return None
+        path = start.group().split(b" ")[1].partition(b"?")[0]
+        return path.lower().endswith(ends)
+
+    return asks
+
+
 def background(data):
     """`data` with the header, if it starts an HTTP request."""
     start = _START.match(data)

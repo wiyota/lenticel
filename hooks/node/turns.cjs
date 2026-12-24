@@ -1,10 +1,11 @@
 // Knows which asynchronous work belongs to the current turn, and when it is over.
 'use strict';
 
-const { AsyncLocalStorage, createHook, executionAsyncId } = require('node:async_hooks');
+const { AsyncLocalStorage, AsyncResource, createHook, executionAsyncId } = require('node:async_hooks');
 
 const { Chance } = require('./chance.cjs');
 const { ofBackground, ofBackgroundMany } = require('./origin.cjs');
+const { Polls, Wakes, isLater } = require('./polls.cjs');
 
 // Work that ends by itself, by the hook that tells its end. Sockets, servers and
 // the like are left out: they stay open after the turn that happened to create them.
@@ -87,6 +88,12 @@ class Turn {
     this.#lastActive = performance.now();
   }
 
+  /** The unfinished work goes on because of `strand`, though it still waits. */
+  passes(id, strand) {
+    const work = this.#pending.get(id);
+    if (work && isLater(strand, work.strand)) work.strand = strand;
+  }
+
   typeOf(id) {
     return this.#pending.get(id)?.type;
   }
@@ -99,24 +106,25 @@ class Turn {
     if (this.#asking.delete(socket)) this.#lastActive = performance.now();
   }
 
-  isIdle() {
+  /** @param {Polls} polls */
+  isIdle(polls) {
     if (this.#asking.size > 0) return false;
     let isWaiting = false;
     for (const work of this.#pending.values()) {
       const part = partOf(work);
       if (part === Part.BUSY) return false;
-      isWaiting ||= part === Part.WAITING;
+      isWaiting ||= part === Part.WAITING && !polls.isWaitingIn(work.strand);
     }
     return !isWaiting || performance.now() - this.#lastActive >= PATIENCE_MS;
   }
 }
 
 class Turns {
-  /** The turn whose event caused the running code. It may be over by now. */
+  /** What caused the running code: a turn, which may be over by now, or a strand of `#polls`. */
   #context = new AsyncLocalStorage();
   /** Turn of each unfinished piece of work. */
   #owners = new Map();
-  /** Turn of each connection on which a request has no answer yet. */
+  /** Turn of each connection on which a request has no answer yet, and what caused the request. */
   #asking = new WeakMap();
   /** Connections that bring events. */
   #sources = new WeakSet();
@@ -124,16 +132,29 @@ class Turns {
   #routed = new WeakSet();
   /** Work caused by events outside of a turn, such as the program's start, has no turn. */
   #current = null;
+  #polls;
+  /** What caused each callback that is running, the innermost last. */
+  #running = [];
+  /** What `Promise.race` and `Promise.any` wait for, by the promise they returned. */
+  #races = new Map();
+  /** The promises of the race that is starting, its own first. */
+  #starting = null;
 
-  constructor() {
+  /** @param {string} [polls] the paths at which the program asks for events, as in `LENTICEL_POLLS` */
+  constructor(polls) {
+    this.#polls = new Polls(polls);
+    if (polls) this.#followWakes();
     const finished = (id) => this.#finished(id);
     createHook({
       init: (id, type, trigger, resource) => {
         const turn = this.#cause();
-        if (!turn || !isCounted(type, trigger)) return;
+        if (!turn) return;
+        if (type === 'PROMISE') this.#starting?.push(id);
+        if (!isCounted(type, trigger)) return;
         this.#owners.set(id, turn);
         turn.started(id, {
           type,
+          strand: this.#context.getStore(),
           timer: type === 'Timeout' ? resource : null,
           job: CRYPTO.has(type) ? new WeakRef(resource) : null,
         });
@@ -142,9 +163,75 @@ class Turns {
         const type = this.#owners.get(id)?.typeOf(id);
         if (ENDS_WITH_CALLBACK.has(type) || CRYPTO.has(type)) finished(id);
       },
-      promiseResolve: finished,
-      destroy: finished,
+      promiseResolve: (id) => {
+        finished(id);
+        this.#races.get(id)?.forEach(finished);
+        this.#races.delete(id);
+      },
+      destroy: (id) => {
+        finished(id);
+        this.#races.delete(id);
+      },
     }).enable();
+    this.#watchRaces();
+  }
+
+  /** A race waits for its first promise only, however long the others take. */
+  #watchRaces() {
+    const turns = this;
+    for (const name of ['race', 'any']) {
+      const start = Promise[name];
+      Promise[name] = { [name](...args) {
+        const outer = turns.#starting;
+        turns.#starting = [];
+        try {
+          return start.apply(this, args);
+        } finally {
+          const [race, ...waits] = turns.#starting;
+          if (race !== undefined) turns.#races.set(race, waits);
+          turns.#starting = outer;
+        }
+      } }[name];
+    }
+  }
+
+  /**
+   * Has code that waited for events belong to those that made it go on.
+   *
+   * It may wait for a promise, or have its own context restored as they arrive, as clients of HTTP do.
+   */
+  #followWakes() {
+    const wakes = new Wakes();
+    createHook({
+      init(id, type, trigger) {
+        if (type === 'PROMISE' && trigger !== executionAsyncId()) wakes.waits(id, trigger);
+      },
+      promiseResolve: (id) => wakes.settled(id, this.#context.getStore()),
+      before: (id) => {
+        const strand = wakes.begins(id) ?? this.#running.at(-1);
+        if (isLater(strand, this.#context.getStore())) this.#context.enterWith(strand);
+        const cause = this.#context.getStore();
+        for (const wait of wakes.above(id)) this.#owners.get(wait)?.passes(wait, cause);
+        this.#running.push(cause);
+      },
+      after: (id) => {
+        this.#running.pop();
+        wakes.ends(id);
+      },
+      destroy: (id) => wakes.forget(id),
+    }).enable();
+    // Since Node.js 24 this restores the context only after the hook above.
+    const turns = this;
+    const { runInAsyncScope } = AsyncResource.prototype;
+    AsyncResource.prototype.runInAsyncScope = function lenticelRun(callback, self, ...args) {
+      const strand = turns.#running.at(-1);
+      return runInAsyncScope.call(this, () => {
+        const run = () => callback.apply(self, args);
+        return isLater(strand, turns.#context.getStore()) ? turns.#context.run(strand, run) : run();
+      });
+    };
+    // Nothing that runs then ends as usual.
+    process.on('uncaughtExceptionMonitor', () => { this.#running = []; });
   }
 
   /**
@@ -167,16 +254,20 @@ class Turns {
     const turns = this;
     const { _writeGeneric: write, push, _destroy: destroy } = Socket.prototype;
     const answered = (socket) => {
-      const turn = turns.#asking.get(socket);
+      const asked = turns.#asking.get(socket);
       turns.#asking.delete(socket);
-      turn?.answered(socket);
-      return turn;
+      asked?.turn.answered(socket);
+      return asked?.strand;
     };
     // Node.js writes again what was written before the connection was open.
     const early = new WeakSet();
     Socket.prototype._writeGeneric = function lenticelWrite(isMany, data, ...args) {
       if (early.delete(this)) return write.call(this, isMany, data, ...args);
       if (this.connecting) early.add(this);
+      if (turns.#routed.has(this) && turns.#polls.sends(this, isMany ? data[0].chunk : data)) {
+        answered(this);
+        return write.call(this, isMany, data, ...args);
+      }
       const turn = turns.#cause();
       if (!turn && turns.#routed.has(this)) {
         return write.call(this, isMany, isMany ? ofBackgroundMany(data) : ofBackground(data), ...args);
@@ -184,21 +275,33 @@ class Turns {
       // Standard output is a socket too, but one that never answers.
       if (turn && this.readable && this.server == null && !turns.#sources.has(this)) {
         answered(this);
-        turns.#asking.set(this, turn);
+        turns.#asking.set(this, { turn, strand: turns.#context.getStore() });
         turn.asks(this);
       }
       return write.call(this, isMany, data, ...args);
     };
     Socket.prototype.push = function lenticelPush(...args) {
-      const turn = answered(this);
-      if (!turn) return push.apply(this, args);
+      const events = turns.#polls.answer(this);
+      if (events) return turns.#arrive(events, () => push.apply(this, args));
       // What the program does with the answer belongs to the turn that asked.
-      return turns.#context.run(turn, () => push.apply(this, args));
+      const strand = answered(this);
+      if (!strand) return push.apply(this, args);
+      return turns.#context.run(strand, () => push.apply(this, args));
     };
     Socket.prototype._destroy = function lenticelDestroy(...args) {
       answered(this);
       return destroy.apply(this, args);
     };
+  }
+
+  /** Runs `receive`, which hands the events of `strand` to the program. */
+  #arrive(strand, receive) {
+    this.#running.push(strand);
+    try {
+      return this.#context.run(strand, receive);
+    } finally {
+      this.#running.pop();
+    }
   }
 
   /** `socket` carries requests to Lenticel, which has to know those that belong to no turn. */
@@ -239,10 +342,10 @@ class Turns {
   }
 
   #check(turn) {
-    if (!turn.waiter || !turn.isIdle()) return;
+    if (!turn.waiter || !turn.isIdle(this.#polls)) return;
     // Something may still start in the same round of the event loop.
     this.#context.exit(() => setImmediate(() => {
-      if (!turn.waiter || !turn.isIdle()) return;
+      if (!turn.waiter || !turn.isIdle(this.#polls)) return;
       const { waiter } = turn;
       turn.waiter = null;
       clearInterval(turn.poll);

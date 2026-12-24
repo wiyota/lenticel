@@ -10,6 +10,13 @@ LENTICEL_ROUTES="discord.com=127.0.0.1:9101"
 LENTICEL_CONTROL="127.0.0.1:9102"
 ```
 
+A program that asks for its events again and again, as with Telegram's `getUpdates`, does so on a
+`LENTICEL_ROUTES` connection. Then one more variable names the ends of those paths:
+
+```sh
+LENTICEL_POLLS="/getUpdates"
+```
+
 It does four things:
 
 - **Redirects connections.** Connections to the named hosts go to Lenticel, whatever library opens
@@ -31,6 +38,12 @@ comes in a later turn, so a turn is also over when only promises are left and no
 for one second. What the handler does later belongs to the turn that is open then. If the program
 dies before that, the rest of the handler is lost, as it is without Lenticel.
 
+With `LENTICEL_POLLS`, the answers to those requests bring the events. The loop that asks for them is
+older than every turn, so here a turn is what goes on because of the answer with its event. The next
+request for events belongs to no turn. The runner gives that one an empty answer. What goes on only
+because of the last answer, and still waits when the program asks again, is the loop itself, so the
+turn does not wait for it.
+
 ## Control protocol
 
 Lines of text over TCP. `<turn>` is any word. `<seed>` is 32 secret bytes in hexadecimal that are the
@@ -43,7 +56,8 @@ same each time the event is delivered. The preload draws the random values of th
 
 The runner sends the event between the two, and `wait` only once the program has received it. It
 knows that from a WebSocket ping sent right after the event: the client answers it after it has
-dispatched the event.
+dispatched the event. With `LENTICEL_POLLS` it knows that from the second request for events after
+the one that the event answered.
 
 If the control connection closes, the program kills itself: the runner is gone, and another one takes
 over the work.

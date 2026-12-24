@@ -295,3 +295,76 @@ test('a request says if no event caused it', async () => {
   service.closeAllConnections();
   for (const server of [service, events, control]) server.close();
 });
+
+test('a turn is what the answer with its event caused, if the program asks again and again', async () => {
+  const asked = [];
+  const polls = [];
+  let isPolled = () => {};
+  const polled = async () => {
+    while (polls.length === 0) await new Promise((done) => { isPolled = done; });
+    return polls.shift();
+  };
+  const service = createServer((request, response) => {
+    if (request.url.startsWith('/poll')) {
+      polls.push(response);
+      isPolled();
+      return;
+    }
+    asked.push([request.url, request.headers['lenticel-turn']]);
+    setTimeout(() => response.end('ok'), 50);
+  });
+  const control = net.createServer();
+  for (const server of [service, control]) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+  }
+  const at = (server) => `127.0.0.1:${server.address().port}`;
+  const printed = run(`
+    import https from 'node:https';
+    const agent = new https.Agent({ keepAlive: true });
+    const viaHttps = (path) => new Promise((done, fail) => {
+      https.get('https://api.example.com' + path, { agent }, async (response) => {
+        let text = '';
+        for await (const chunk of response) text += chunk;
+        done(text);
+      }).on('error', fail);
+    });
+    const viaFetch = async (path) => (await fetch('https://api.example.com' + path)).text();
+    const sleep = (time) => new Promise((done) => setTimeout(done, time));
+    const handle = async (event, ask) => {
+      await ask('/first/' + event);
+      void sleep(200).then(() => ask('/last/' + event));
+    };
+    for (const ask of [viaHttps, viaFetch]) {
+      for (;;) {
+        const event = await ask('/poll?timeout=9');
+        if (event === 'next') break;
+        if (event !== 'nothing') void handle(event, ask);
+      }
+    }
+    process.exit();
+  `, { LENTICEL_ROUTES: `api.example.com=${at(service)}`, LENTICEL_CONTROL: at(control), LENTICEL_POLLS: '/poll' });
+  const [runner] = await once(control, 'connection');
+  runner.setEncoding('utf8');
+  let id = 0;
+  for (const client of ['https', 'fetch']) {
+    for (const _ of [1, 2, 3]) {
+      id += 1;
+      const poll = await polled();
+      runner.write(`begin ${id}\n`);
+      assert.deepEqual(await once(runner, 'data'), [`begun ${id}\n`]);
+      poll.end(String(id));
+      (await polled()).end('nothing');
+      polls.push(await polled());
+      const start = performance.now();
+      runner.write(`wait ${id}\n`);
+      assert.deepEqual(await once(runner, 'data'), [`idle ${id}\n`]);
+      assert.ok(performance.now() - start < 900, `${client} without patience`);
+      assert.deepEqual(asked.splice(0), [[`/first/${id}`, undefined], [`/last/${id}`, undefined]]);
+    }
+    (await polled()).end('next');
+  }
+  assert.equal(await printed, '');
+  service.closeAllConnections();
+  for (const server of [service, control]) server.close();
+});
