@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
-use crate::effects::{EffectError, RequestId, Step, TurnEffects};
+use crate::effects::{Attempt, EffectError, RequestId, Step, TurnEffects};
 use crate::exchange::{Cause, DestinationError, Destinations, Outbound, Sender};
 
 /// Largest request accepted from the container.
@@ -195,7 +195,8 @@ impl EffectPort {
             tracing::debug!(request = %destination.key(&outbound), "request outside of a turn");
             let (sender, destination) = (self.sender.clone(), destination.clone());
             let _exchange = self.exchanges.spawn(async move {
-                respond(reply, sender.send(&destination, outbound).await);
+                let attempt = Attempt::First;
+                respond(reply, sender.send(&destination, outbound, attempt).await);
                 Event::Untracked
             });
             return Ok(());
@@ -228,9 +229,12 @@ impl EffectPort {
         if let Some((seed, slot)) = self.turn.as_ref().and_then(|turn| turn.origin(request)) {
             outbound = destination.stamped(outbound, seed, slot);
         }
+        let turn = self.turn.as_ref();
+        let attempt = turn.map_or(Attempt::First, |turn| turn.attempt(request));
         let sender = self.sender.clone();
         let _exchange = self.exchanges.spawn(async move {
-            Event::Finished(request, sender.send(&destination, outbound).await)
+            let outcome = sender.send(&destination, outbound, attempt).await;
+            Event::Finished(request, outcome)
         });
     }
 }

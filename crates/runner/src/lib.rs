@@ -9,7 +9,7 @@
 //! that one dies or no longer reaches the platform that sends the events.
 //!
 //! The program runs as a child process here; putting it into a container is
-//! still to come. Discord is the only source of events so far.
+//! still to come. Events come from Discord or Slack.
 
 mod control;
 mod death;
@@ -21,10 +21,12 @@ mod keep;
 mod life;
 mod line;
 mod path;
+mod slack;
 mod worker;
 
 pub use discord::Discord;
 pub use guest::Program;
 pub use hooks::Hooks;
 pub use keep::keep;
+pub use slack::Slack;
 pub use worker::{FailedEvent, Platform, Stopped, Worker, run};

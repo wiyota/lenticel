@@ -18,6 +18,8 @@ use lenticel_core::{EffectKey, EffectSlot, FailureKind, RecordedOutcome, Recorde
 use tokio::time::timeout;
 
 use crate::body::{self, NonceField};
+use crate::done::DoneBefore;
+use crate::effects::Attempt;
 
 /// Largest response kept in the journal.
 const LARGEST_RESPONSE: usize = 8 * 1024 * 1024;
@@ -106,6 +108,7 @@ pub struct Destination {
     headers: HeaderMap,
     answers: BTreeMap<String, RecordedResponse>,
     nonce: Option<NonceField>,
+    done_before: Vec<(DoneBefore, RecordedResponse)>,
 }
 
 impl Destination {
@@ -125,6 +128,7 @@ impl Destination {
             headers: HeaderMap::new(),
             answers: BTreeMap::new(),
             nonce: None,
+            done_before: Vec::new(),
         })
     }
 
@@ -143,7 +147,7 @@ impl Destination {
         Ok(self)
     }
 
-    /// Answers `GET path` with `response` instead of asking the service.
+    /// Answers requests for `path` with `response` instead of asking the service.
     #[must_use]
     pub fn with_answer(mut self, path: impl Into<String>, response: RecordedResponse) -> Self {
         let _previous = self.answers.insert(path.into(), response);
@@ -159,11 +163,28 @@ impl Destination {
         self
     }
 
+    /// Has the program get `response` when a request that is sent again is answered with `sign`.
+    #[must_use]
+    pub fn with_done_before(mut self, sign: DoneBefore, response: RecordedResponse) -> Self {
+        self.done_before.push((sign, response));
+        self
+    }
+
+    /// What the program is told when the service answered a repeated request to `path` with
+    /// `outcome`.
+    fn told_again(&self, path: &str, outcome: RecordedOutcome) -> RecordedOutcome {
+        let mut signs = self.done_before.iter();
+        match signs.find(|(sign, _)| sign.is_said_by(path, &outcome)) {
+            Some((_, first)) => RecordedOutcome::Response(first.clone()),
+            None => outcome,
+        }
+    }
+
     /// The nonce field that `outbound` has or may have.
     fn nonce_of(&self, outbound: &Outbound) -> Option<&NonceField> {
-        self.nonce.as_ref().filter(|nonce| {
-            outbound.method == Method::POST && nonce.is_for(&outbound.path_and_query)
-        })
+        self.nonce
+            .as_ref()
+            .filter(|nonce| outbound.method == Method::POST && nonce.is_for(outbound.path()))
     }
 
     /// What identifies `outbound` in the journal. Headers are left out: they
@@ -195,9 +216,7 @@ impl Destination {
     }
 
     pub(crate) fn answer(&self, outbound: &Outbound) -> Option<&RecordedResponse> {
-        (outbound.method == Method::GET)
-            .then(|| self.answers.get(outbound.path_and_query.as_str()))
-            .flatten()
+        self.answers.get(outbound.path_and_query.as_str())
     }
 
     fn request(&self, outbound: Outbound) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
@@ -245,6 +264,11 @@ impl Outbound {
         }
     }
 
+    fn path(&self) -> &str {
+        let path = self.path_and_query.split_once('?');
+        path.map_or(&self.path_and_query, |(path, _)| path)
+    }
+
     pub(crate) fn new(method: Method, uri: &Uri, headers: HeaderMap, body: Bytes) -> Self {
         let path_and_query = uri
             .path_and_query()
@@ -289,11 +313,17 @@ impl Sender {
         &self,
         destination: &Destination,
         outbound: Outbound,
+        attempt: Attempt,
     ) -> RecordedOutcome {
-        match timeout(PATIENCE, self.exchange(destination, outbound)).await {
+        let path = outbound.path().to_owned();
+        let outcome = match timeout(PATIENCE, self.exchange(destination, outbound)).await {
             Ok(Ok(response)) => RecordedOutcome::Response(response),
             Ok(Err(failure)) => failure,
             Err(elapsed) => failed(FailureKind::TimedOut, &elapsed),
+        };
+        match attempt {
+            Attempt::First => outcome,
+            Attempt::Repeated => destination.told_again(&path, outcome),
         }
     }
 

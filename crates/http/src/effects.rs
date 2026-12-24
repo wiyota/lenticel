@@ -14,6 +14,13 @@ use sha2::{Digest as _, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(u64);
 
+/// Whether a request may have reached the service before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    First,
+    Repeated,
+}
+
 /// What the proxy has to do for one request.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +122,20 @@ impl TurnEffects {
     /// The event and the slot of a request that is being sent.
     pub(crate) fn origin(&self, request: RequestId) -> Option<(&[u8; 32], &EffectSlot)> {
         self.event.as_ref().zip(self.sending.get(&request))
+    }
+
+    /// Whether an earlier attempt may have sent this request too.
+    pub(crate) fn attempt(&self, request: RequestId) -> Attempt {
+        let slot = self.sending.get(&request);
+        let is_known = slot.is_some_and(|slot| {
+            let effect = (slot.key().clone(), slot.occurrence());
+            self.prior.contains_key(&effect)
+        });
+        if is_known {
+            Attempt::Repeated
+        } else {
+            Attempt::First
+        }
     }
 
     /// The container asks for `key`.

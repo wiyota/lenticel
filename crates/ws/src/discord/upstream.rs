@@ -2,25 +2,18 @@
 
 use std::future::pending;
 use std::ops::ControlFlow;
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use lenticel_core::{SessionBootstrap, UpstreamCursor};
-use rustls::{ClientConfig, RootCertStore};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{self, Message};
-use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
-};
 
 use super::pace::{Pace, Purpose};
 use super::{Action, AfterClose, KEEP_SESSION, Link, LinkError, SessionChange, Target};
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+use crate::dial::{Socket, dial};
 
 /// Longest wait for a connection, for `Hello`, and for a close to be sent.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -399,19 +392,5 @@ async fn next_frame(
 
 async fn connect(base: &str) -> Result<Socket, tungstenite::Error> {
     let url = format!("{}/?v=10&encoding=json", base.trim_end_matches('/'));
-    let roots = RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(std::io::Error::other)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = Connector::Rustls(Arc::new(tls));
-    let connecting = connect_async_tls_with_config(url, None, true, Some(connector));
-    match timeout(PATIENCE, connecting).await {
-        Ok(connected) => connected.map(|(socket, _response)| socket),
-        Err(elapsed) => Err(std::io::Error::from(elapsed).into()),
-    }
+    dial(&url, PATIENCE).await
 }
