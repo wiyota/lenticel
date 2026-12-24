@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use lenticel_core::{
     Arrival, CursorAdvance, Draft, InputPos, PlotError, PlotSnapshot, PlotStore, TurnCommit,
-    TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
+    TurnId, TurnOrigin, TurnTrigger,
 };
 use lenticel_http::{DestinationError, Destinations, EffectError, EffectPort, PortEvent};
 use lenticel_ws::discord::{
@@ -290,7 +290,14 @@ impl<'a> Life<'a> {
                 self.deadline = after(START);
                 Ok(())
             }
-            Input::Guest(Some(event)) => self.guest(event, ports, source).await,
+            Input::Guest(Some(event)) => {
+                if matches!(event, GuestEvent::Identified(_)) {
+                    // Discord may connect now, and sends what was missed only once. So the Plot
+                    // has to be there to keep it.
+                    store.verify_generation(self.snapshot.generation())?;
+                }
+                self.guest(event, ports, source).await
+            }
             Input::Request(None) => Err(restart("the effect port stopped")),
             Input::Request(Some(request)) => {
                 ports.effects.handle(store, request)?;
@@ -411,14 +418,7 @@ impl<'a> Life<'a> {
         match notice {
             Notice::Save(bootstrap) => {
                 store.save_session_bootstrap(self.snapshot.generation(), &bootstrap)?;
-                let start = UpstreamCursor::new(
-                    bootstrap.session_epoch(),
-                    bootstrap.initial_cursor().to_vec(),
-                );
                 let is_new = matches!(source.saved_as(bootstrap), SessionChange::New);
-                if is_new {
-                    source.kept(start);
-                }
                 if is_new && ports.gateway.session().is_some() {
                     self.news = News::Restart;
                 }
@@ -430,9 +430,8 @@ impl<'a> Life<'a> {
                 }
             }
             Notice::Deliver { cursor, text } => {
-                let event = Event::new(cursor.clone(), text);
+                let event = Event::new(cursor, text);
                 store.receive(self.snapshot.generation(), &event.arrival())?;
-                source.kept(cursor);
                 source.queue(event);
             }
             Notice::Pass(cursor) => {
