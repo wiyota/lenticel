@@ -5,6 +5,7 @@
 //! to the service itself.
 
 use lenticel_core::{Arrival, PlotSnapshot, Reception, SessionBootstrap};
+use lenticel_http::Poll;
 
 use crate::death::Death;
 use crate::inbox::{Event, Room};
@@ -24,7 +25,7 @@ pub(crate) trait Source {
 #[derive(Debug)]
 pub(crate) enum Happening {
     /// The connection to the service may open now, which can make it forget events. Call
-    /// [`Line::connect`] once it is sure that the Plot takes them.
+    /// [`Line::connect`] once it is sure that the Plot takes them. May come again.
     Connecting,
     /// Write this, then call [`Line::written`]. It comes again until then, also in a later run.
     Write(Write),
@@ -46,14 +47,20 @@ pub(crate) enum Write {
 /// The events of a service on their way to one program.
 pub(crate) trait Line {
     /// Which of the program's connections belong here and where they go, as `LENTICEL_EVENTS`
-    /// has it.
-    fn route(&self) -> &str;
+    /// has it. `None` if the program asks for its events instead.
+    fn route(&self) -> Option<&str>;
 
     /// Waits for what happens next. Can be cancelled.
     ///
     /// Has to be called while a turn runs too. Takes nothing from the service without
     /// [`Room::Left`].
     async fn next(&mut self, room: Room) -> Result<Happening, Death>;
+
+    /// Takes in a request of the program for its events, if the service has such.
+    fn polled(&mut self, poll: Poll) -> Happening {
+        tracing::warn!(?poll, "nobody answers this");
+        Happening::Changed
+    }
 
     /// Connects to the service, unless that is done.
     fn connect(&mut self) -> Result<(), Death>;

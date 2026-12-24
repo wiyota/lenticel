@@ -9,12 +9,16 @@
 const HEADER = 'lenticel-turn: none\r\n';
 const START = /^[A-Z]+ [^\r\n]* HTTP\/1\.1\r\n/;
 
+/** The first line of `data`, if it starts an HTTP request. */
+function startIn(data) {
+  // Characters and bytes are the same in latin1.
+  return START.exec(typeof data === 'string' ? data : data.latin1Slice(0, 16_384))?.[0];
+}
+
 /** `data` with the header, if it starts an HTTP request. */
 function ofBackground(data) {
-  // Characters and bytes are the same in latin1.
-  const start = START.exec(typeof data === 'string' ? data : data.latin1Slice(0, 16_384));
-  if (!start) return data;
-  const [line] = start;
+  const line = startIn(data);
+  if (!line) return data;
   if (typeof data === 'string') return line + HEADER + data.slice(line.length);
   return Buffer.concat([Buffer.from(line + HEADER, 'latin1'), data.subarray(line.length)]);
 }
@@ -27,4 +31,4 @@ function ofBackgroundMany(writes) {
   return marked;
 }
 
-module.exports = { ofBackground, ofBackgroundMany };
+module.exports = { ofBackground, ofBackgroundMany, startIn };

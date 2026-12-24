@@ -5,20 +5,16 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use http_body_util::{BodyExt as _, Empty, Limited};
-use hyper::body::Bytes;
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::header::AUTHORIZATION;
 use hyper::{Request, StatusCode};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 use super::frame::{Envelope, FromSlack, Parting, Reply};
+use crate::client::{client, jittered};
 use crate::dial::{Socket, dial};
 
 /// Longest wait for an address, a connection, its greeting, or a frame to be sent.
@@ -150,19 +146,12 @@ impl Upstream {
 
     /// Asks Slack where to connect.
     async fn address(&self) -> Result<String, OpenError> {
-        let connector = HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
-            .map_err(broken)?
-            .https_or_http()
-            .enable_all_versions()
-            .build();
-        let client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>> =
-            Client::builder(TokioExecutor::new()).build(connector);
+        let client = client().map_err(broken)?;
         let base = self.api_url.trim_end_matches('/');
         let request = Request::post(format!("{base}/api/apps.connections.open"))
             .header(AUTHORIZATION, format!("Bearer {}", self.app_token))
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(Empty::new())
+            .body(Full::default())
             .map_err(broken)?;
         let response = client.request(request).await.map_err(broken)?;
         let status = response.status();
@@ -193,11 +182,6 @@ struct Address {
 
 fn broken(error: impl std::fmt::Display) -> OpenError {
     OpenError::Broken(error.to_string())
-}
-
-/// Between half of `pause` and all of it, so that apps do not come back all at once.
-fn jittered(pause: Duration) -> Duration {
-    pause.mul_f64(fastrand::f64().midpoint(1.0))
 }
 
 async fn finished(opening: &mut Option<Opening>) -> Result<Socket, OpenError> {

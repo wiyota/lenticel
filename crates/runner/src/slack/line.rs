@@ -108,8 +108,8 @@ impl SlackLine<'_> {
 }
 
 impl Line for SlackLine<'_> {
-    fn route(&self) -> &str {
-        &self.route
+    fn route(&self) -> Option<&str> {
+        Some(&self.route)
     }
 
     async fn next(&mut self, room: Room) -> Result<Happening, Death> {

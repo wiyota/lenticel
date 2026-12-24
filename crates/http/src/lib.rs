@@ -2,16 +2,19 @@
 //!
 //! The container sends its requests to an [`EffectPort`] instead of the real
 //! service. [`TurnEffects`] decides for each one whether it goes out, is
-//! answered from the journal of an earlier attempt, or has to wait.
+//! answered from the journal of an earlier attempt, or has to wait. A [`Poll`] asks for events, so
+//! the runner answers it.
 
 mod body;
 mod done;
 mod effects;
 mod exchange;
+mod poll;
 mod port;
 
 pub use body::NonceField;
 pub use done::DoneBefore;
 pub use effects::{EffectError, RequestId, Step, TurnEffects};
 pub use exchange::{Destination, DestinationError, Destinations};
+pub use poll::{Abandoned, Poll};
 pub use port::{EffectPort, PortEvent};

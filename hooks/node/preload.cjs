@@ -3,6 +3,7 @@
 //
 //   LENTICEL_EVENTS   connections that bring events, e.g. "*.discord.gg=127.0.0.1:9100"
 //   LENTICEL_ROUTES   connections for everything else, e.g. "discord.com=127.0.0.1:9101"
+//   LENTICEL_POLLS    ends of the paths at which the program asks for events, e.g. "/getUpdates"
 //   LENTICEL_CONTROL  address of the runner's control socket
 //
 // Several routes are separated by commas. See README.md for the control protocol.
@@ -14,7 +15,7 @@ const chance = require('./chance.cjs');
 const { redirect } = require('./redirect.cjs');
 const { Turns } = require('./turns.cjs');
 
-const turns = new Turns();
+const turns = new Turns(process.env.LENTICEL_POLLS);
 turns.watch(Socket);
 redirect({
   events: process.env.LENTICEL_EVENTS,

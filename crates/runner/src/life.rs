@@ -100,10 +100,17 @@ impl Life<'_> {
         let control = Control::listen().await?;
         let destinations = self.worker.destinations()?;
         let mut guest = self.worker.start(vec![
-            ("LENTICEL_EVENTS", line.route().to_owned()),
+            (
+                "LENTICEL_EVENTS",
+                line.route().unwrap_or_default().to_owned(),
+            ),
             (
                 "LENTICEL_ROUTES",
                 routes(&destinations, effects.local_addr()?),
+            ),
+            (
+                "LENTICEL_POLLS",
+                destinations.polls().collect::<Vec<_>>().join(","),
             ),
             ("LENTICEL_CONTROL", control.address().to_string()),
         ])?;
@@ -161,7 +168,11 @@ impl Life<'_> {
             Input::Line(happening) => self.happened(happening, ports, store).await,
             Input::Request(None) => Err(Death::restart("the effect port stopped")),
             Input::Request(Some(request)) => {
-                ports.effects.handle(store, request)?;
+                if let Some(poll) = ports.effects.handle(store, request)? {
+                    // It says nothing about how the turn goes on.
+                    let happening = ports.line.polled(poll);
+                    return self.happened(happening, ports, store).await;
+                }
                 self.extend_turn(&ports.effects);
                 self.wait_again(ports).await
             }

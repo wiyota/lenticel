@@ -102,6 +102,20 @@ An upstream may instead send an event until it is told that the event arrived, a
 
 For Slack, the name is the `event_id`, and the runner numbers the events itself, because Slack has no order of its own. A command or a form takes an answer for the user with the acknowledgement, which only the program knows: the runner keeps it like any event, then waits up to two seconds for the program's own acknowledgement and passes that on. For all other events Slack hears at once that they arrived, and what the program acknowledges goes nowhere.
 
+#### Programs That Ask for Their Events
+
+A bot on Telegram may have no connection that brings events. It asks for them again and again (`getUpdates`), and each question confirms what came before its `offset`. A program that dies while it handles an update has often confirmed it already. So the runner asks Telegram itself:
+
+- It keeps each update in the Plot before it asks for later ones. Its cursor is the `update_id` and the time of arrival. A runner that was replaced can only confirm what the Plot has, and it checks its generation before every question. This upstream holds its events until they are confirmed, so there is nothing to recognize and no name to remember.
+- Telegram keeps an update for a day, and numbers them anew at random after a week without any. If the last one arrived more than two days ago, the runner therefore asks without an `offset`: nothing that the Plot has can come again.
+- The program's own questions reach the runner through the Effect port (`Destination::with_polls`), which hands them over as `Poll`s instead of recording them. The runner answers one with the event of a turn. It answers the next with nothing: that is the probe. With the one after that the program has given the event to its handlers, and the runner asks the preload when they are done. If the `offset` of a question shows that the event did not arrive, the program gets it again.
+- What would take the updates away is answered without Telegram: `deleteWebhook`, `close` and `logOut` succeed, `setWebhook` fails, and a question with a negative `offset`, which skips what waits, gets nothing. Libraries call some of these at every start, and a program under Lenticel starts again after every crash.
+- The token is part of the path in Telegram's API. The program has a placeholder there, and so has the journal.
+
+The preload cannot find the work of such a turn as it does for a connection that brings events (Q2). A promise goes on in the context of the code that waits for it, and the loop that asks for events is older than every turn. So with `LENTICEL_POLLS` it follows what *settled* a promise or woke a task. [Loring et al.](https://www.microsoft.com/en-us/research/wp-content/uploads/2017/08/NodeAsyncContext.pdf) call this the causal context, as opposed to the linking one. Each answer with events has a number, and code belongs to the highest number that made it go on. What has only the number of the last, empty answer when the program asks again is the loop itself, and the turn does not wait for it.
+
+**Results at a simulated Telegram (2026-12-24, [`trials/telegram`](trials/telegram)):** unmodified bots on grammY and python-telegram-bot lost none of 360 messages in 36 kills and freezes. Three were answered twice: Telegram has nothing by which to recognize a message that is sent again, so one that was on its way when the runner died may arrive twice under `RetrySend`.
+
 An upstream that does hold its events until they are acknowledged can skip `receive` and go straight to `open_turn`. For its events, the rules about redelivery below apply.
 
 For events that are not kept, a new epoch is saved **between** turns. While the current generation is running such a turn, `save_session_bootstrap` refuses a new `session_epoch` (`TurnStillOpen`), because that turn could no longer commit and its event would not return. The runner lets the turn finish first; if it cannot finish, the runner kills the container and claims again, and the interrupted turn is then abandoned with its epoch.

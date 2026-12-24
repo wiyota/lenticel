@@ -12,6 +12,9 @@ LENTICEL_CONTROL="127.0.0.1:9102"
 
 Python loads `sitecustomize.py` from there when it starts. Needs CPython 3.11 to 3.13.
 
+For a program that asks for its events again and again, `LENTICEL_POLLS="/getUpdates"` names the
+ends of the paths that it asks at.
+
 It does the same as the [Node.js preload](../node/README.md), which also describes the control
 protocol:
 
@@ -44,4 +47,6 @@ as it is without Lenticel.
 - A thread counts only if it was started with `run_in_executor` or `asyncio.to_thread`.
 - Not repeated: the time, the order of a `set` of strings, the randomness of `random.Random()`
   objects, NumPy and other threads, and which of two concurrent tasks draws first.
+- With `LENTICEL_POLLS`, a program without asyncio works if its main thread handles its events before
+  it asks for the next ones. If it handles them in threads of its own, its turns are over too early.
 - The program's own `sitecustomize` module is not loaded.

@@ -2,6 +2,7 @@
 
 import http.server
 import os
+import queue
 import socket
 import subprocess
 import sys
@@ -13,10 +14,11 @@ from pathlib import Path
 HOOK = Path(__file__).parent.parent
 
 
-def start(source: str, **env: str) -> subprocess.Popen:
+def start(source: str, stdin=None, **env: str) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-c", source],
         env={**os.environ, "PYTHONPATH": str(HOOK), "no_proxy": "*", **env},
+        stdin=stdin,
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -265,6 +267,118 @@ asyncio.run(main())
         self.runner.shutdown(socket.SHUT_RDWR)
         self.runner.close()
         self.assertEqual(self.program.wait(timeout=20), -9)
+
+
+class Polled(unittest.TestCase):
+    """A program that asks for its events again and again, on a connection that it keeps."""
+
+    def test_a_turn_is_what_the_answer_with_its_event_caused(self):
+        service, service_at = listen()
+        control, control_at = listen()
+        program = start(
+            r"""
+import asyncio
+async def connect():
+    return await asyncio.open_connection('api.example.com', 443, ssl=True)
+async def ask(connection, path):
+    reader, writer = connection
+    writer.write(f'POST /{path} HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n'.encode())
+    return (await reader.readline()).decode().strip()
+async def later(event):
+    await asyncio.sleep(0.2)
+    asyncio.create_task(last(event))
+async def last(event):
+    await ask(await connect(), f'last/{event}')
+async def handle(event):
+    await ask(await connect(), f'first/{event}')
+    asyncio.create_task(later(event))
+async def main():
+    connection = await connect()
+    while True:
+        # As libraries do that time each request out.
+        event = await asyncio.create_task(ask(connection, 'poll?timeout=9'))
+        if event != 'nothing':
+            keep = asyncio.create_task(handle(event))
+asyncio.run(main())
+""",
+            LENTICEL_ROUTES=f"api.example.com={service_at}",
+            LENTICEL_CONTROL=control_at,
+            LENTICEL_POLLS="/poll",
+        )
+        self.addCleanup(program.stdout.close)
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+        asked, polls = [], queue.Queue()
+
+        def serve(connection):
+            with connection, connection.makefile("rb") as lines:
+                while line := lines.readline():
+                    head = [line]
+                    while (line := lines.readline()).strip():
+                        head.append(line)
+                    path = head[0].split()[1].decode()
+                    if path.startswith("/poll"):
+                        polls.put(connection)
+                        continue
+                    asked.append((path, b"lenticel-turn: none\r\n" in head))
+                    time.sleep(0.05)
+                    connection.sendall(b"done\n")
+
+        def accept():
+            while True:
+                try:
+                    connection = service.accept()[0]
+                except OSError:
+                    return
+                threading.Thread(target=serve, args=[connection], daemon=True).start()
+
+        threading.Thread(target=accept, daemon=True).start()
+        runner = control.accept()[0]
+        reports = runner.makefile("r")
+        for item in (service, control, runner, reports):
+            self.addCleanup(item.close)
+        runner.settimeout(20)
+        for name in ("1", "2", "3"):
+            poll = polls.get(timeout=20)
+            runner.sendall(f"begin {name}\n".encode())
+            self.assertEqual(reports.readline(), f"begun {name}\n")
+            poll.sendall(f"{name}\n".encode())
+            polls.get(timeout=20).sendall(b"nothing\n")
+            polls.put(polls.get(timeout=20))
+            begin = time.monotonic()
+            runner.sendall(f"wait {name}\n".encode())
+            self.assertEqual(reports.readline(), f"idle {name}\n")
+            self.assertLess(time.monotonic() - begin, 0.9, "without PATIENCE")
+            wanted = [(f"/first/{name}", False), (f"/last/{name}", False)]
+            self.assertEqual(asked, wanted)
+            asked.clear()
+
+    def test_a_program_without_asyncio_draws_the_same_random_values_again(self):
+        control, control_at = listen()
+        self.addCleanup(control.close)
+        program = start(
+            "import random\nwhile True:\n    input()\n    print(random.random(), flush=True)",
+            subprocess.PIPE,
+            LENTICEL_CONTROL=control_at,
+            LENTICEL_POLLS="/poll",
+        )
+        self.addCleanup(program.stdin.close)
+        self.addCleanup(program.stdout.close)
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+        runner = control.accept()[0]
+        reports = runner.makefile("r")
+        self.addCleanup(runner.close)
+        self.addCleanup(reports.close)
+        drawn = []
+        for name, seed in ((1, "01"), (2, "02"), (3, "01")):
+            runner.sendall(f"begin {name} {seed * 32}\n".encode())
+            self.assertEqual(reports.readline(), f"begun {name}\n")
+            program.stdin.write("\n")
+            program.stdin.flush()
+            drawn.append(program.stdout.readline())
+        self.assertNotEqual(drawn[0], drawn[1])
+        self.assertEqual(drawn[0], drawn[2])
 
 
 if __name__ == "__main__":

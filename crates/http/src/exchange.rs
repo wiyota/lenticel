@@ -96,6 +96,12 @@ impl Destinations {
         self.by_host.keys().map(String::as_str)
     }
 
+    /// The path ends of [`Destination::with_polls`].
+    pub fn polls(&self) -> impl Iterator<Item = &str> {
+        let polls = self.by_host.values().flat_map(|service| &service.polls);
+        polls.map(String::as_str)
+    }
+
     pub(crate) fn of(&self, outbound: &Outbound) -> Option<&Destination> {
         self.by_host.get(&outbound.host)
     }
@@ -106,7 +112,9 @@ impl Destinations {
 pub struct Destination {
     base: String,
     headers: HeaderMap,
-    answers: BTreeMap<String, RecordedResponse>,
+    segment: Option<Segment>,
+    polls: Vec<String>,
+    answers: Vec<(String, RecordedResponse)>,
     nonce: Option<NonceField>,
     done_before: Vec<(DoneBefore, RecordedResponse)>,
 }
@@ -126,7 +134,9 @@ impl Destination {
         Ok(Self {
             base: base.to_owned(),
             headers: HeaderMap::new(),
-            answers: BTreeMap::new(),
+            segment: None,
+            polls: Vec::new(),
+            answers: Vec::new(),
             nonce: None,
             done_before: Vec::new(),
         })
@@ -147,10 +157,41 @@ impl Destination {
         Ok(self)
     }
 
-    /// Answers requests for `path` with `response` instead of asking the service.
+    /// Sends `prefix` and `secret` in place of the first part of the path that starts with `prefix`,
+    /// for a service that takes its credentials there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DestinationError`] if `secret` has other characters than letters, digits and `-_.~:`.
+    pub fn with_secret_in_path(
+        mut self,
+        prefix: impl Into<String>,
+        secret: &str,
+    ) -> Result<Self, DestinationError> {
+        let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.~:".contains(&byte);
+        if secret.is_empty() || !secret.bytes().all(is_plain) {
+            return Err(unusable("a secret that cannot be in a path"));
+        }
+        let prefix = prefix.into();
+        self.segment = Some(Segment {
+            full: format!("{prefix}{secret}"),
+            prefix,
+        });
+        Ok(self)
+    }
+
+    /// Leaves requests whose path ends with `path_end` to the runner, as [`crate::Poll`]s.
     #[must_use]
-    pub fn with_answer(mut self, path: impl Into<String>, response: RecordedResponse) -> Self {
-        let _previous = self.answers.insert(path.into(), response);
+    pub fn with_polls(mut self, path_end: impl Into<String>) -> Self {
+        self.polls.push(path_end.into());
+        self
+    }
+
+    /// Answers requests whose path ends with `path_end` with `response` instead of asking the
+    /// service.
+    #[must_use]
+    pub fn with_answer(mut self, path_end: impl Into<String>, response: RecordedResponse) -> Self {
+        self.answers.push((path_end.into(), response));
         self
     }
 
@@ -216,11 +257,21 @@ impl Destination {
     }
 
     pub(crate) fn answer(&self, outbound: &Outbound) -> Option<&RecordedResponse> {
-        self.answers.get(outbound.path_and_query.as_str())
+        let mut answers = self.answers.iter();
+        let answer = answers.find(|(end, _)| ends(outbound.path(), end));
+        answer.map(|(_, response)| response)
+    }
+
+    pub(crate) fn is_polled_by(&self, outbound: &Outbound) -> bool {
+        self.polls.iter().any(|end| ends(outbound.path(), end))
     }
 
     fn request(&self, outbound: Outbound) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
-        let uri = format!("{}{}", self.base, outbound.path_and_query);
+        let path_and_query = match &self.segment {
+            Some(segment) => segment.put_into(&outbound.path_and_query),
+            None => outbound.path_and_query,
+        };
+        let uri = format!("{}{path_and_query}", self.base);
         let mut request = Request::builder()
             .method(outbound.method)
             .uri(uri)
@@ -233,6 +284,32 @@ impl Destination {
             let _previous = headers.insert(name, value.clone());
         }
         Ok(request)
+    }
+}
+
+/// Whether `path` ends with `end`. Services that name their methods there do not mind the case.
+fn ends(path: &str, end: &str) -> bool {
+    let start = path.len().checked_sub(end.len());
+    let tail = start.and_then(|start| path.as_bytes().get(start..));
+    tail.is_some_and(|tail| tail.eq_ignore_ascii_case(end.as_bytes()))
+}
+
+/// The part of the path that has the credentials.
+#[derive(Clone)]
+struct Segment {
+    prefix: String,
+    full: String,
+}
+
+impl Segment {
+    fn put_into(&self, path_and_query: &str) -> String {
+        let path = path_and_query.split('?').next().unwrap_or_default();
+        let query = path_and_query.strip_prefix(path).unwrap_or_default();
+        let mut parts: Vec<_> = path.split('/').collect();
+        if let Some(part) = parts.iter_mut().find(|part| part.starts_with(&self.prefix)) {
+            *part = &self.full;
+        }
+        parts.join("/") + query
     }
 }
 
@@ -267,6 +344,18 @@ impl Outbound {
     fn path(&self) -> &str {
         let path = self.path_and_query.split_once('?');
         path.map_or(&self.path_and_query, |(path, _)| path)
+    }
+
+    pub(crate) fn query(&self) -> Option<&str> {
+        self.path_and_query.split_once('?').map(|(_, query)| query)
+    }
+
+    pub(crate) const fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    pub(crate) const fn body(&self) -> &Bytes {
+        &self.body
     }
 
     pub(crate) fn new(method: Method, uri: &Uri, headers: HeaderMap, body: Bytes) -> Self {

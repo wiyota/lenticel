@@ -19,6 +19,7 @@ use crate::life::live;
 use crate::line::Source;
 use crate::path::Service;
 use crate::slack::Slack;
+use crate::telegram::Telegram;
 
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
@@ -50,6 +51,8 @@ pub enum Platform {
     Discord(Discord),
     /// An app on Slack.
     Slack(Slack),
+    /// A bot on Telegram.
+    Telegram(Telegram),
 }
 
 impl From<Discord> for Platform {
@@ -61,6 +64,12 @@ impl From<Discord> for Platform {
 impl From<Slack> for Platform {
     fn from(slack: Slack) -> Self {
         Self::Slack(slack)
+    }
+}
+
+impl From<Telegram> for Platform {
+    fn from(telegram: Telegram) -> Self {
+        Self::Telegram(telegram)
     }
 }
 
@@ -101,7 +110,8 @@ impl Worker {
     ///
     /// Messages to a Discord channel carry a nonce by which Discord recognizes a second
     /// one for a few minutes, so sending those again is safe if the runner is
-    /// back by then. Other requests, such as reactions or edits, have none, nor has any to Slack.
+    /// back by then. Other requests, such as reactions or edits, have none, nor has any to
+    /// Slack or Telegram.
     /// The nonce replaces the program's own.
     #[must_use]
     pub const fn on_ambiguity(mut self, policy: AmbiguousPolicy) -> Self {
@@ -150,6 +160,7 @@ impl Worker {
         match &self.platform {
             Platform::Discord(discord) => discord.urls().into_iter().map(at).collect(),
             Platform::Slack(slack) => slack.urls().into_iter().map(at).collect(),
+            Platform::Telegram(telegram) => telegram.urls().into_iter().map(at).collect(),
         }
     }
 
@@ -173,6 +184,7 @@ impl Worker {
         match &self.platform {
             Platform::Discord(discord) => discord.add_to(self.services.clone()),
             Platform::Slack(slack) => slack.add_to(self.services.clone()),
+            Platform::Telegram(telegram) => telegram.add_to(self.services.clone()),
         }
     }
 
@@ -192,6 +204,7 @@ impl Worker {
         let token = match &self.platform {
             Platform::Discord(discord) => discord.token(),
             Platform::Slack(slack) => slack.token(),
+            Platform::Telegram(telegram) => telegram.token(),
         };
         Seed::of(token, event.as_bytes())
     }
@@ -270,6 +283,10 @@ pub(crate) async fn run_until(
     match &worker.platform {
         Platform::Discord(discord) => attend(store, worker, &mut discord.source(), asked).await,
         Platform::Slack(slack) => attend(store, worker, &mut slack.source(), asked).await,
+        Platform::Telegram(telegram) => match telegram.source() {
+            Ok(mut source) => attend(store, worker, &mut source, asked).await,
+            Err(stopped) => stopped,
+        },
     }
 }
 
