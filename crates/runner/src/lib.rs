@@ -6,7 +6,7 @@
 //! starts it again and delivers the same event.
 //!
 //! [`keep`] does so on one of several machines at a time, and on another when
-//! that one dies.
+//! that one dies or no longer reaches Discord.
 //!
 //! The program runs as a child process here; putting it into a container is
 //! still to come. Discord is the only source of events so far.
@@ -16,6 +16,7 @@ mod guest;
 mod hooks;
 mod keep;
 mod life;
+mod path;
 mod source;
 mod worker;
 

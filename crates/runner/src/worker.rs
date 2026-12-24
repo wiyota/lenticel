@@ -15,6 +15,7 @@ use tokio::time::sleep;
 use crate::control::Seed;
 use crate::guest::{Guest, Program};
 use crate::life::{Death, Life};
+use crate::path::Service;
 use crate::source::Source;
 
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
@@ -127,6 +128,17 @@ impl DiscordWorker {
     pub const fn hold_timeout(mut self, timeout: Duration) -> Self {
         self.hold_timeout = timeout;
         self
+    }
+
+    /// Without these the program can do nothing.
+    pub(crate) fn needed(&self) -> Result<Vec<Service>, Stopped> {
+        let at = |url: &String| {
+            Service::at(url).ok_or_else(|| Stopped::Unusable(format!("not a URL: {url}")))
+        };
+        [&self.gateway_url, &self.api_url]
+            .into_iter()
+            .map(at)
+            .collect()
     }
 
     pub(crate) fn start(&self, ports: Vec<(&str, String)>) -> std::io::Result<Guest> {
