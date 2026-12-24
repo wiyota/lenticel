@@ -20,7 +20,8 @@ const ASKED_PER_TERM: u32 = 3;
 /// Call it on every machine that may run the worker. One of them starts the program;
 /// the others wait. When that one dies, another starts the program at most a
 /// term and a third later. A runner that finds that it lost the lease, or that could not renew it
-/// for a `term`, kills its program and waits as the others do.
+/// for a `term`, kills its program and waits as the others do. If a runner without the lease claims
+/// the Plot, the one that has it claims it back.
 ///
 /// Calls to `store` block the task, and those to `lease` a thread of their own. When `asked`
 /// is over, such as when the machine shuts down, the lease is free before this returns. When
@@ -59,10 +60,18 @@ pub async fn keep(
                     () = &mut asked => break Stopped::Asked,
                 }
             }
-            // Its writes were refused before it saw that the lease was gone.
-            Stopped::Superseded if !tenure.is_current() => {}
+            // Either its writes were refused before it saw that the lease was gone, or it has the
+            // lease and a claim came through late, of a runner that had it before.
+            Stopped::Superseded => {
+                if tenure.is_current() {
+                    tracing::warn!("another runner claimed the Plot without the lease");
+                }
+                tokio::select! {
+                    () = sleep(pause(term)) => {}
+                    () = &mut asked => break Stopped::Asked,
+                }
+            }
             other @ (Stopped::Asked
-            | Stopped::Superseded
             | Stopped::Refused(_)
             | Stopped::Quarantined(_)
             | Stopped::Ambiguous(_)

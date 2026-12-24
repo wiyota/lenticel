@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use lenticel_core::{
-    AmbiguousPolicy, Held, Holder, InputPos, Lease, LeaseError, MemoryLease, MemoryPlot,
-    PlotStore as _,
+    AmbiguousPolicy, Arrival, CursorAdvance, EffectSlot, FencedCommand, FencedReply, Generation,
+    Held, Holder, InputPos, IntentOutcome, Lease, LeaseError, MemoryLease, MemoryPlot, OpenedTurn,
+    PlotError, PlotSnapshot, PlotStore, RecordedOutcome, SessionBootstrap, TurnCommit, TurnId,
+    TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use lenticel_runner::{DiscordWorker, FailedEvent, Hooks, Program, Stopped, keep, run};
 use rustix::process::{Pid, test_kill_process};
@@ -76,8 +78,23 @@ impl Discord {
         let mut socket = accept_async(stream).await.expect("handshake");
         let hello = r#"{"op":10,"d":{"heartbeat_interval":45000}}"#;
         socket.send(Message::text(hello)).await.expect("hello");
-        while let Some(Ok(frame)) = socket.next().await {
-            let events = self.answer(frame.to_text().unwrap_or_default());
+        // How many events of the session it was sent, once it has one.
+        let mut sent = None;
+        loop {
+            let events = tokio::select! {
+                frame = socket.next() => {
+                    let Some(Ok(frame)) = frame else { return };
+                    let (events, seen) = self.answer(frame.to_text().unwrap_or_default());
+                    sent = seen.or(sent);
+                    events
+                }
+                () = sleep(Duration::from_millis(10)) => {
+                    let state = self.state.lock().expect("lock");
+                    let news = sent.map_or_else(Vec::new, |sent| state.log[sent..].to_vec());
+                    sent = sent.and(Some(state.log.len()));
+                    news
+                }
+            };
             let mut frames =
                 futures_util::stream::iter(events).map(|event| Ok(Message::text(event)));
             if socket.send_all(&mut frames).await.is_err() {
@@ -86,20 +103,22 @@ impl Discord {
         }
     }
 
-    fn answer(&self, frame: &str) -> Vec<String> {
+    /// What it sends then, and how many events of the session the bot has after that.
+    fn answer(&self, frame: &str) -> (Vec<String>, Option<usize>) {
         let mut state = self.state.lock().expect("lock");
         if frame.starts_with(r#"{"op":2"#) {
             assert!(frame.contains(r#""token":"real""#), "{frame}");
             state.identifies = state.identifies.saturating_add(1);
-            state.log.clone()
+            (state.log.clone(), Some(state.log.len()))
         } else if frame.starts_with(r#"{"op":6"#) {
             let seen = frame.rsplit_once(r#""seq":"#).expect("seq").1;
             let seen: usize = seen.trim_end_matches('}').parse().expect("number");
             assert!(seen >= state.forgotten, "Discord ends the session: {frame}");
             state.forgotten = state.log.len();
-            state.log.iter().skip(seen).cloned().collect()
+            let missed = state.log.iter().skip(seen).cloned().collect();
+            (missed, Some(state.log.len()))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         }
     }
 
@@ -126,6 +145,15 @@ impl Discord {
             let answer = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}";
             stream.write_all(answer.as_bytes()).await.expect("answer");
         }
+    }
+
+    /// Another message.
+    fn say(&self, content: &str) {
+        let log = &mut self.state.lock().expect("lock").log;
+        let seq = log.len().saturating_add(1);
+        log.push(format!(
+            r#"{{"op":0,"t":"MESSAGE_CREATE","s":{seq},"d":{{"content":"{content}"}}}}"#
+        ));
     }
 
     fn received(&self) -> Vec<String> {
@@ -350,4 +378,123 @@ async fn a_runner_that_is_asked_to_stop_leaves_nothing_in_doubt() {
     // The next one would stop if it did not know whether the answer was sent.
     run_until(&mut plot, &worker, &discord, 2).await;
     assert_eq!(discord.received(), ["slow", "b"], "once each");
+}
+
+/// A Plot that several runners reach.
+#[derive(Debug, Clone, Default)]
+struct Shared(Arc<Mutex<MemoryPlot>>);
+
+impl Shared {
+    fn plot(&self) -> std::sync::MutexGuard<'_, MemoryPlot> {
+        self.0.lock().expect("lock")
+    }
+}
+
+impl PlotStore for Shared {
+    fn claim(&mut self) -> Result<PlotSnapshot, PlotError> {
+        self.plot().claim()
+    }
+    fn verify_generation(&self, generation: Generation) -> Result<(), PlotError> {
+        self.plot().verify_generation(generation)
+    }
+    fn open_turn(
+        &mut self,
+        generation: Generation,
+        expected_pos: InputPos,
+        trigger: TurnTrigger,
+    ) -> Result<OpenedTurn, PlotError> {
+        self.plot().open_turn(generation, expected_pos, trigger)
+    }
+    fn save_session_bootstrap(
+        &mut self,
+        generation: Generation,
+        bootstrap: &SessionBootstrap,
+    ) -> Result<(), PlotError> {
+        self.plot().save_session_bootstrap(generation, bootstrap)
+    }
+    fn receive(&mut self, generation: Generation, arrival: &Arrival) -> Result<(), PlotError> {
+        self.plot().receive(generation, arrival)
+    }
+    fn advance_level0_cursor(
+        &mut self,
+        generation: Generation,
+        advance: CursorAdvance,
+        cursor: &UpstreamCursor,
+    ) -> Result<(), PlotError> {
+        self.plot()
+            .advance_level0_cursor(generation, advance, cursor)
+    }
+    fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>, PlotError> {
+        self.plot().read(key)
+    }
+    fn record_intent(
+        &mut self,
+        generation: Generation,
+        slot: EffectSlot,
+    ) -> Result<IntentOutcome, PlotError> {
+        self.plot().record_intent(generation, slot)
+    }
+    fn prepare_ambiguous_retry(
+        &mut self,
+        generation: Generation,
+        slot: &EffectSlot,
+    ) -> Result<(), PlotError> {
+        self.plot().prepare_ambiguous_retry(generation, slot)
+    }
+    fn record_outcome(
+        &mut self,
+        generation: Generation,
+        slot: &EffectSlot,
+        outcome: RecordedOutcome,
+    ) -> Result<(), PlotError> {
+        self.plot().record_outcome(generation, slot, outcome)
+    }
+    fn commit_turn(&mut self, commit: &TurnCommit<'_>) -> Result<(), PlotError> {
+        self.plot().commit_turn(commit)
+    }
+    fn skip_poison_turn(
+        &mut self,
+        generation: Generation,
+        turn: TurnId,
+        advance: CursorAdvance,
+        origin: TurnOrigin<'_>,
+    ) -> Result<(), PlotError> {
+        self.plot()
+            .skip_poison_turn(generation, turn, advance, origin)
+    }
+    fn execute_fenced(
+        &mut self,
+        generation: Generation,
+        command: &FencedCommand,
+    ) -> Result<FencedReply, PlotError> {
+        self.plot().execute_fenced(generation, command)
+    }
+}
+
+#[tokio::test]
+async fn the_holder_of_the_lease_goes_on_after_a_late_claim_of_another_runner() {
+    const TERM: Duration = Duration::from_millis(600);
+    let discord = Discord::start(&["say a"]).await;
+    let marks = tempfile::tempdir().expect("directory");
+    let worker = worker(&discord, &marks);
+    let plot = Shared::default();
+    let script = async {
+        while discord.received().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        // The turn has time to commit.
+        sleep(Duration::from_millis(300)).await;
+        let late = plot.clone().claim().expect("claim").generation();
+        discord.say("say b");
+        while discord.received().len() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(plot.verify_generation(late).is_err(), "claimed back");
+    };
+    let mut store = plot.clone();
+    tokio::select! {
+        stopped = keep(&mut store, &worker, MemoryLease::new(), TERM, pending()) => panic!("{stopped:?}"),
+        done = timeout(LIMIT, script) => done.expect("in time"),
+    }
+    assert_eq!(discord.received(), ["a", "b"], "once each");
 }
