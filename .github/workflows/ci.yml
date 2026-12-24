@@ -101,6 +101,7 @@ jobs:
         run: |
           quint typecheck specs/lenticel.qnt
           quint typecheck specs/redelivery.qnt
+          quint typecheck specs/listeners.qnt
       - name: Scenarios
         run: quint test --backend typescript specs/lenticel_test.qnt
       - name: Random traces
@@ -109,3 +110,4 @@ jobs:
         run: |
           quint run --backend typescript --max-samples "$SAMPLES" --max-steps 30 --invariant safety specs/lenticel.qnt
           quint run --backend typescript --max-samples "$SAMPLES" --max-steps 40 --invariant safety specs/redelivery.qnt
+          quint run --backend typescript --max-samples "$SAMPLES" --max-steps 40 --invariant safety specs/listeners.qnt
