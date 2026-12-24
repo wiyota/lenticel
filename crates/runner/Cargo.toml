@@ -11,6 +11,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+jiff.workspace = true
 lenticel-core.workspace = true
 lenticel-http.workspace = true
 lenticel-ws.workspace = true

@@ -71,8 +71,8 @@ pub(crate) trait Line {
     /// Tells the program what is not part of any turn. Called only while none is open.
     async fn between_turns(&mut self) -> Result<(), Death>;
 
-    /// Whether the program takes events.
-    fn is_ready(&self) -> bool;
+    /// Whether the program takes `event` now.
+    fn is_ready(&self, event: &Event) -> bool;
 
     /// Sends the program `event`, and a probe that makes [`Happening::Reached`] `turn`.
     fn deliver(&mut self, turn: u64, event: &Event);

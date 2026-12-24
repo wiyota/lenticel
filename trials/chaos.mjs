@@ -62,28 +62,35 @@ export class Chaos {
    * @param {string} tokens the file with the credentials
    * @param {string[]} command the program and its arguments
    * @param {Record<string, string>} env of the runner
+   * @param {number} count how many runners share the program. A single one is replaced when it is
+   *   frozen, and has to end then. One of several is only frozen for a while.
    */
-  async run(tokens, command, env = {}) {
+  async run(tokens, command, env = {}, count = 1) {
     const socket = join(this.out, 'plot.sock');
     this.#start(join(target, 'debug/lenticel-plotd'), [socket]);
     await sleep(300);
     const example = join(target, 'debug/examples', this.name);
     const start = () => this.#start(example, [socket, tokens, ...command], env);
-    let runner = start();
+    const runners = Array.from({ length: count }, start);
     await this.ready;
     for (;;) {
-      const ended = await Promise.race([runner.gone.then((code) => ({ code })), sleep(between(LIFE))]);
+      const ended = await Promise.race([...runners.map(({ gone }) => gone.then((code) => ({ code }))), sleep(between(LIFE))]);
       if (ended) throw new Error(`the runner stopped by itself with ${ended.code}; see ${this.out}`);
       if (this.#state !== 'running' || MODE === 'none') continue;
       this.disturbed += 1;
-      const former = runner;
+      const at = Math.floor(Math.random() * count);
+      const former = runners[at];
       if (MODE === 'kill') {
         former.kill('SIGKILL');
         await former.gone;
-        runner = start();
+        runners[at] = start();
+      } else if (count > 1) {
+        former.kill('SIGSTOP');
+        await sleep(4000);
+        former.kill('SIGCONT');
       } else {
         former.kill('SIGSTOP');
-        runner = start();
+        runners[at] = start();
         await sleep(4000);
         former.kill('SIGCONT');
         if (await Promise.race([former.gone, sleep(20_000, 'alive')]) === 'alive') {
@@ -113,9 +120,9 @@ export function results(messages) {
     };
   });
 }
-export const isDone = ({ answers, edited, reactions }) => answers === 1 && edited === 1 && reactions === 1;
+export const isDone = ({ text, ...counts }) => Object.values(counts).every((count) => count === 1);
 /** The same, but maybe more than once, which no waiting changes. */
-export const isOver = ({ answers, edited, reactions }) => answers > 0 && edited > 0 && reactions > 0;
+export const isOver = ({ text, ...counts }) => Object.values(counts).every((count) => count > 0);
 
 /** Prints what `last`, the results, amount to, with `more`. */
 export function report(last, chaos, more) {

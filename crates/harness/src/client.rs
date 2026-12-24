@@ -5,15 +5,17 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use lenticel_core::{
     Arrival, Board, BoardError, CursorAdvance, EffectSlot, FencedCommand, FencedReply, Generation,
-    InputPos, IntentOutcome, Offer, OpenedTurn, PlotError, PlotSnapshot, PlotStore, Reception,
-    RecordedOutcome, SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
+    Held, Holder, InputPos, IntentOutcome, Lease, LeaseError, Offer, OpenedTurn, PlotError,
+    PlotSnapshot, PlotStore, Reception, RecordedOutcome, SessionBootstrap, TurnCommit, TurnId,
+    TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use serde::de::DeserializeOwned;
 
-use crate::wire::{Advance, BoardRequest, Origin, Request, receive, send};
+use crate::wire::{Advance, BoardRequest, LeaseRequest, Origin, Request, receive, send};
 
 /// Connection to the Plot held by `lenticel-plotd`.
 ///
@@ -82,6 +84,18 @@ impl Board for RemotePlot {
 
     fn notice(&mut self) -> Result<Option<Vec<u8>>, BoardError> {
         self.ask(BoardRequest::Notice)
+    }
+}
+
+impl Lease for RemotePlot {
+    fn hold(&mut self, holder: Holder, term: Duration) -> Result<Held, LeaseError> {
+        let answer = self.call(&Request::Lease(LeaseRequest::Hold(holder, term)));
+        answer.map_err(|error| LeaseError::new(error.to_string()))
+    }
+
+    fn release(&mut self, holder: Holder) -> Result<(), LeaseError> {
+        let answer = self.call(&Request::Lease(LeaseRequest::Release(holder)));
+        answer.map_err(|error| LeaseError::new(error.to_string()))
     }
 }
 

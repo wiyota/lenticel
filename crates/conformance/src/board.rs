@@ -53,13 +53,16 @@ pub fn passes_on_offers(store: &mut (impl PlotStore + Board)) {
     assert_eq!(store.offers(), Ok(Vec::new()), "all removed");
 
     for number in 0..=MOST_OFFERS {
-        let mut digest = [0; 32];
-        for (to, from) in digest.iter_mut().zip(number.to_be_bytes()) {
-            *to = from;
-        }
-        let offer = Offer::new(Identity::new(digest, 1, 1_000), Vec::new());
-        store.leave(&offer).expect("an answer");
+        store.leave(&numbered(number)).expect("an answer");
     }
-    let waiting = store.offers().expect("an answer").len();
-    assert_eq!(waiting, MOST_OFFERS, "no more than that");
+    let most = store.offers().expect("an answer").len();
+    assert_eq!(most, MOST_OFFERS, "no more than that");
+}
+
+fn numbered(number: usize) -> Offer {
+    let mut digest = [0; 32];
+    for (to, from) in digest.iter_mut().zip(number.to_be_bytes()) {
+        *to = from;
+    }
+    Offer::new(Identity::new(digest, 1, 1_000), Vec::new())
 }

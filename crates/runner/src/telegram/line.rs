@@ -169,7 +169,7 @@ impl Line for TelegramLine<'_> {
         Ok(())
     }
 
-    fn is_ready(&self) -> bool {
+    fn is_ready(&self, _event: &Event) -> bool {
         self.held.is_some()
     }
 

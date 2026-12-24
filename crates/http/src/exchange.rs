@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
@@ -107,13 +108,18 @@ impl Destinations {
     }
 }
 
+/// What a header is at the moment.
+type LiveValue = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// One service.
 #[derive(Clone)]
 pub struct Destination {
     base: String,
     headers: HeaderMap,
     segment: Option<Segment>,
+    live_headers: Vec<(HeaderName, LiveValue)>,
     polls: Vec<String>,
+    left: Vec<String>,
     answers: Vec<(String, RecordedResponse)>,
     nonce: Option<NonceField>,
     done_before: Vec<(DoneBefore, RecordedResponse)>,
@@ -135,7 +141,9 @@ impl Destination {
             base: base.to_owned(),
             headers: HeaderMap::new(),
             segment: None,
+            live_headers: Vec::new(),
             polls: Vec::new(),
+            left: Vec::new(),
             answers: Vec::new(),
             nonce: None,
             done_before: Vec::new(),
@@ -154,6 +162,23 @@ impl Destination {
         let mut value: HeaderValue = value.parse().map_err(unusable)?;
         value.set_sensitive(true);
         let _previous = self.headers.insert(name, value);
+        Ok(self)
+    }
+
+    /// Sets `name` to what `value` returns when a request is sent, for credentials that are replaced
+    /// from time to time. Without a value, or with one that is not valid in a header, the request
+    /// goes out as [`Self::with_header`] left it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DestinationError`] if `name` is not valid.
+    pub fn with_live_header(
+        mut self,
+        name: &str,
+        value: impl Fn() -> Option<String> + Send + Sync + 'static,
+    ) -> Result<Self, DestinationError> {
+        let name: HeaderName = name.parse().map_err(unusable)?;
+        self.live_headers.push((name, Arc::new(value)));
         Ok(self)
     }
 
@@ -180,10 +205,19 @@ impl Destination {
         Ok(self)
     }
 
-    /// Leaves requests whose path ends with `path_end` to the runner, as [`crate::Poll`]s.
+    /// Leaves requests whose path ends with `path_end` to the runner, as [`crate::Poll`]s. The program
+    /// asks for its events with them.
     #[must_use]
     pub fn with_polls(mut self, path_end: impl Into<String>) -> Self {
         self.polls.push(path_end.into());
+        self
+    }
+
+    /// Leaves requests whose path ends with `path_end` to the runner, as [`crate::Poll`]s, though the
+    /// program does not get its events in answer.
+    #[must_use]
+    pub fn with_left(mut self, path_end: impl Into<String>) -> Self {
+        self.left.push(path_end.into());
         self
     }
 
@@ -263,7 +297,8 @@ impl Destination {
     }
 
     pub(crate) fn is_polled_by(&self, outbound: &Outbound) -> bool {
-        self.polls.iter().any(|end| ends(outbound.path(), end))
+        let mut ends_left = self.polls.iter().chain(&self.left);
+        ends_left.any(|end| ends(outbound.path(), end))
     }
 
     fn request(&self, outbound: Outbound) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
@@ -282,6 +317,12 @@ impl Destination {
         }
         for (name, value) in &self.headers {
             let _previous = headers.insert(name, value.clone());
+        }
+        for (name, value) in &self.live_headers {
+            if let Some(Ok(mut value)) = value().map(HeaderValue::try_from) {
+                value.set_sensitive(true);
+                let _previous = headers.insert(name, value);
+            }
         }
         Ok(request)
     }
@@ -344,6 +385,10 @@ impl Outbound {
     fn path(&self) -> &str {
         let path = self.path_and_query.split_once('?');
         path.map_or(&self.path_and_query, |(path, _)| path)
+    }
+
+    pub(crate) fn method(&self) -> &str {
+        self.method.as_str()
     }
 
     pub(crate) fn query(&self) -> Option<&str> {

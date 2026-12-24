@@ -299,7 +299,7 @@ impl Line for DiscordLine<'_> {
         Ok(())
     }
 
-    fn is_ready(&self) -> bool {
+    fn is_ready(&self, _event: &Event) -> bool {
         matches!(self.gateway, Gateway::Live(_))
     }
 

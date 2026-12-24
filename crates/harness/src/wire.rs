@@ -6,11 +6,12 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
 use lenticel_core::{
     Arrival, CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, FencedCommand,
-    Generation, InputPos, Offer, PlotError, RecordedOutcome, SessionBootstrap, TurnId, TurnOrigin,
-    TurnTrigger, UpstreamCursor,
+    Generation, Holder, InputPos, Offer, PlotError, RecordedOutcome, SessionBootstrap, TurnId,
+    TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,15 @@ pub(crate) enum Request {
     },
     /// A call of [`lenticel_core::Board`] instead.
     Board(BoardRequest),
+    /// A call of [`lenticel_core::Lease`] instead.
+    Lease(LeaseRequest),
+}
+
+/// One [`lenticel_core::Lease`] call.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum LeaseRequest {
+    Hold(Holder, Duration),
+    Release(Holder),
 }
 
 /// One [`lenticel_core::Board`] call.

@@ -11,7 +11,7 @@ use url::form_urlencoded;
 use crate::body;
 use crate::exchange::Outbound;
 
-/// A request to a path of [`crate::Destination::with_polls`]. It is not sent on and not recorded.
+/// A request to a path of [`crate::Destination::with_polls`] or [`crate::Destination::with_left`]. It is not sent on and not recorded.
 ///
 /// Dropping it answers with an error.
 #[derive(Debug)]
@@ -36,6 +36,12 @@ impl std::error::Error for Abandoned {}
 impl Poll {
     pub(crate) const fn new(request: Outbound, reply: oneshot::Sender<RecordedOutcome>) -> Self {
         Self { request, reply }
+    }
+
+    /// The method of the request, such as `GET`.
+    #[must_use]
+    pub fn method(&self) -> &str {
+        self.request.method()
     }
 
     /// The parameter `name`, from the query or from a body of JSON or of a form.
