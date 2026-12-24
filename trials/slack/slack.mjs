@@ -4,11 +4,12 @@
 // event without a reply comes again in a new envelope, a few times. Some come again although they
 // had one. Connections are closed after a while, with a warning before.
 import { createServer } from 'node:http';
+import { writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
 
-export const APP_TOKEN = 'xapp-real';
-export const BOT_TOKEN = 'xoxb-real';
+const APP_TOKEN = 'xapp-real';
+const BOT_TOKEN = 'xoxb-real';
 /** How long Slack waits for a reply. */
 const PATIENCE = 3000;
 /** Pauses before an event comes again. The real ones over HTTP are 0, 1 and 5 minutes. */
@@ -18,7 +19,7 @@ const REPEATED = 0.2;
 const LATENCY = 40;
 
 export class Slack {
-  messages = [];
+  #messages = [];
   /** Event ids that went without a reply to the end. */
   lost = [];
   refused = 0;
@@ -29,9 +30,14 @@ export class Slack {
   #waiting = new Map();
   #numbers = 0;
 
-  /** @param life shortest and longest time a connection stays open, in milliseconds. */
-  constructor(life) {
+  /**
+   * @param life shortest and longest time a connection stays open, in milliseconds.
+   * @param tokens where to write the tokens of the app.
+   */
+  constructor(life, tokens) {
     this.life = life;
+    this.tokens = tokens;
+    writeFileSync(tokens, `${APP_TOKEN}\n${BOT_TOKEN}\n`);
     this.http = createServer((request, response) => this.#request(request, response));
     new WebSocketServer({ server: this.http }).on('connection', (socket) => this.#connected(socket));
   }
@@ -41,22 +47,34 @@ export class Slack {
     this.url = `http://127.0.0.1:${this.http.address().port}`;
   }
 
+  async close() {}
+
+  counts() {
+    const { lost, refused, repeated, retried, connections } = this;
+    return { givenUp: lost.length, retried, repeated, connections, refused };
+  }
+
+  async messages() {
+    return this.#messages;
+  }
+
   #next(prefix) {
     this.#numbers += 1;
     return `${prefix}${this.#numbers}`;
   }
 
-  /** A user writes `text`. */
-  say(text) {
+  /** Someone writes `text`. */
+  say(text, user = 'U1') {
     const ts = `${Date.now() / 1000}`.padEnd(14, '0') + this.#next('');
-    this.messages.push({ ts, user: 'U1', text, reactions: [] });
-    const event = { type: 'message', channel: 'C1', channel_type: 'channel', user: 'U1', text, ts, event_ts: ts };
+    this.#messages.push({ ts, text, reactions: [] });
+    const event = { type: 'message', channel: 'C1', channel_type: 'channel', user, text, ts, event_ts: ts };
     const payload = {
       type: 'event_callback', event_id: this.#next('Ev'), event_time: Math.floor(Date.now() / 1000),
       team_id: 'T1', api_app_id: 'A1', event,
       authorizations: [{ team_id: 'T1', user_id: 'UBOT', is_bot: true, is_enterprise_install: false }],
     };
     this.#deliver(payload, 0);
+    return ts;
   }
 
   /** A user sends a command. Returns what the app answers, or nothing if it is too late. */
@@ -147,15 +165,14 @@ export class Slack {
       this.refused += 1;
       return { ok: false, error: 'invalid_auth' };
     }
-    const message = this.messages.find(({ ts }) => ts === (args.ts ?? args.timestamp));
+    const message = this.#messages.find(({ ts }) => ts === (args.ts ?? args.timestamp));
     switch (method) {
       case 'apps.connections.open':
         return { ok: true, url: `${this.url.replace('http', 'ws')}/link?ticket=${this.#next('')}` };
       case 'auth.test':
         return { ok: true, team_id: 'T1', user_id: 'UBOT', bot_id: 'BBOT' };
       case 'chat.postMessage': {
-        const ts = `${Date.now() / 1000}`.padEnd(14, '0') + this.#next('');
-        this.messages.push({ ts, user: 'UBOT', text: args.text, reactions: [] });
+        const ts = this.say(args.text, 'UBOT');
         return { ok: true, channel: args.channel, ts, message: { text: args.text } };
       }
       case 'chat.update':
@@ -165,6 +182,15 @@ export class Slack {
         if (message.reactions.includes(args.name)) return { ok: false, error: 'already_reacted' };
         message.reactions.push(args.name);
         return { ok: true };
+      case 'conversations.create':
+        return { ok: true, channel: { id: 'C1' } };
+      case 'conversations.archive':
+        return { ok: true };
+      case 'conversations.history':
+        return {
+          ok: true,
+          messages: this.#messages.map(({ reactions, ...rest }) => ({ ...rest, reactions: reactions.map((name) => ({ name })) })),
+        };
       default:
         return { ok: false, error: 'unknown_method' };
     }
