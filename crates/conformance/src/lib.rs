@@ -13,7 +13,7 @@
 //! ```
 //!
 //! A [`Lease`](lenticel_core::Lease) has [`keeps_a_lease`], and a [`Board`](lenticel_core::Board)
-//! has [`{claim_and_keep, passes_on_offers}`].
+//! has [`passes_on_offers`].
 
 #![expect(clippy::expect_used, reason = "a failure here is a failed test")]
 
