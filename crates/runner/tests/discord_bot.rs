@@ -75,7 +75,10 @@ impl Discord {
     }
 
     async fn gateway_connection(self, stream: TcpStream) {
-        let mut socket = accept_async(stream).await.expect("handshake");
+        // A runner that only looks whether Discord is there hangs up at once.
+        let Ok(mut socket) = accept_async(stream).await else {
+            return;
+        };
         let hello = r#"{"op":10,"d":{"heartbeat_interval":45000}}"#;
         socket.send(Message::text(hello)).await.expect("hello");
         // How many events of the session it was sent, once it has one.
@@ -124,6 +127,9 @@ impl Discord {
 
     async fn serve_api(self, listener: TcpListener) {
         while let Ok((mut stream, _)) = listener.accept().await {
+            if matches!(stream.peek(&mut [0]).await, Ok(0) | Err(_)) {
+                continue;
+            }
             let mut text = String::new();
             while !text.ends_with('}') {
                 let mut buffer = [0; 4096];
@@ -494,6 +500,107 @@ async fn the_holder_of_the_lease_goes_on_after_a_late_claim_of_another_runner() 
     let mut store = plot.clone();
     tokio::select! {
         stopped = keep(&mut store, &worker, MemoryLease::new(), TERM, pending()) => panic!("{stopped:?}"),
+        done = timeout(LIMIT, script) => done.expect("in time"),
+    }
+    assert_eq!(discord.received(), ["a", "b"], "once each");
+}
+
+/// The only way from one machine to a service, until it is cut.
+#[derive(Debug)]
+struct Cable {
+    address: SocketAddr,
+    carrying: tokio::task::JoinHandle<()>,
+}
+
+impl Cable {
+    async fn to(service: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let carrying = tokio::spawn(Self::carry(listener, service));
+        Self { address, carrying }
+    }
+
+    async fn carry(listener: TcpListener, service: SocketAddr) {
+        let mut carried = tokio::task::JoinSet::new();
+        while let Ok((mut near, _)) = listener.accept().await {
+            let _connection = carried.spawn(async move {
+                let mut far = TcpStream::connect(service).await?;
+                tokio::io::copy_bidirectional(&mut near, &mut far).await
+            });
+        }
+    }
+
+    fn cut(&self) {
+        self.carrying.abort();
+    }
+}
+
+/// A runner's machine, with a bot of its own, and its ways to the Gateway and the API.
+struct Machine {
+    marks: TempDir,
+    worker: DiscordWorker,
+    gateway: Cable,
+    api: Cable,
+}
+
+impl Machine {
+    async fn near(discord: &Discord) -> Self {
+        let marks = tempfile::tempdir().expect("directory");
+        let gateway = Cable::to(discord.gateway).await;
+        let api = Cable::to(discord.api).await;
+        let worker = worker(discord, &marks).at(
+            format!("ws://{}", gateway.address),
+            format!("http://{}", api.address),
+        );
+        Self {
+            marks,
+            worker,
+            gateway,
+            api,
+        }
+    }
+
+    fn pid(&self) -> Option<String> {
+        std::fs::read_to_string(self.marks.path().join("pid")).ok()
+    }
+}
+
+#[tokio::test]
+async fn a_runner_that_no_longer_reaches_discord_hands_over_only_to_one_that_does() {
+    const TERM: Duration = Duration::from_millis(600);
+    let discord = Discord::start(&["say a"]).await;
+    let (one, other) = (Machine::near(&discord).await, Machine::near(&discord).await);
+    let (plot, lease) = (Shared::default(), MemoryLease::new());
+    let (mut ones, mut others) = (plot.clone(), plot);
+    let first = keep(&mut ones, &one.worker, lease.clone(), TERM, pending());
+    let second = async {
+        becomes(&one.marks, Bot::Running).await;
+        keep(&mut others, &other.worker, lease, TERM, pending()).await
+    };
+    let script = async {
+        while discord.received().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        sleep(TERM * 2).await;
+        assert_eq!(bot(&other.marks), Bot::Gone, "one bot is enough");
+        // The API alone is not enough for a bot.
+        one.gateway.cut();
+        becomes(&other.marks, Bot::Running).await;
+        becomes(&one.marks, Bot::Gone).await;
+        discord.say("say b");
+        while discord.received().len() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let running = other.pid();
+        other.api.cut();
+        sleep(TERM * 6).await;
+        assert_eq!(bot(&other.marks), Bot::Running, "nobody else reaches it");
+        assert_eq!(other.pid(), running, "not started again");
+        assert_eq!(bot(&one.marks), Bot::Gone, "it cannot do any better");
+    };
+    tokio::select! {
+        stopped = first => panic!("{stopped:?}"),
+        stopped = second => panic!("{stopped:?}"),
         done = timeout(LIMIT, script) => done.expect("in time"),
     }
     assert_eq!(discord.received(), ["a", "b"], "once each");
