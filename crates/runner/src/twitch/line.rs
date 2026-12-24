@@ -23,8 +23,9 @@ use crate::worker::Stopped;
 
 /// How often the program hears something. It waits 10 seconds for it.
 const KEEPALIVE: Duration = Duration::from_secs(4);
-/// How long a program has to subscribe after it connected. Twitch closes other connections then.
-const SUBSCRIBING: Duration = Duration::from_secs(10);
+/// How long a program has to subscribe to everything after it connected. Twitch itself gives it 10
+/// seconds for the first one.
+const SUBSCRIBING: Duration = Duration::from_secs(30);
 /// How long to wait before Twitch is asked for a token again.
 const PAUSE: Duration = Duration::from_secs(2);
 

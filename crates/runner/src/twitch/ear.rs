@@ -124,6 +124,20 @@ struct Shared {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                role: Role::Listening,
+                held: VecDeque::new(),
+                settled: Vec::new(),
+                notice: None,
+                ended: None,
+            }),
+            wanted: watch::Sender::new(BTreeSet::new()),
+            changed: Notify::new(),
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -242,17 +256,7 @@ impl Shared {
 impl Ear {
     /// Listens over `upstream`, and shares it over `board` with other runners, if there are any.
     pub(super) fn open(login: Arc<Login>, upstream: Upstream, board: Option<SharedBoard>) -> Self {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                role: Role::Listening,
-                held: VecDeque::new(),
-                settled: Vec::new(),
-                notice: None,
-                ended: None,
-            }),
-            wanted: watch::Sender::new(BTreeSet::new()),
-            changed: Notify::new(),
-        });
+        let shared = Arc::new(Shared::new());
         let (told, outcomes) = watch::channel(Outcomes::new());
         let (sender, heard) = mpsc::channel(WAITING);
         let mut tasks = JoinSet::new();
@@ -368,5 +372,103 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         self.0.shared.state().role = Role::Listening;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lenticel_core::{Arrival, MemoryPlot, PlotStore as _, ReceivedEvent, UpstreamCursor};
+
+    use super::*;
+
+    fn offer(name: u8, arrived_ms: u64) -> Offer {
+        let until = arrived_ms.saturating_add(60_000);
+        Offer::new(Identity::new([name; 32], arrived_ms, until), vec![name])
+    }
+
+    /// A runner that heard `offers` a while ago.
+    fn runner(role: Role, offers: &[Offer]) -> Shared {
+        let shared = Shared::new();
+        let mut state = shared.state();
+        state.role = role;
+        for offer in offers {
+            state.add(Held {
+                offer: offer.clone(),
+                since: Instant::now().checked_sub(PATIENCE).expect("a while"),
+                copies: Copies::Here,
+            });
+        }
+        drop(state);
+        shared
+    }
+
+    fn holds(shared: &Shared) -> Vec<Offer> {
+        shared
+            .state()
+            .held
+            .iter()
+            .map(|held| held.offer.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_listener_offers_only_what_the_plot_does_not_know() {
+        let mut plot = MemoryPlot::new();
+        let (known, missing) = (offer(1, now_ms()), offer(2, now_ms()));
+        let generation = plot.claim().expect("claim").generation();
+        let event = ReceivedEvent::new(UpstreamCursor::new(1, vec![1]), vec![1]);
+        let arrival = Arrival::Named(event, known.identity());
+        let _new = plot.receive(generation, &arrival).expect("receive");
+
+        let listener = runner(Role::Listening, &[known, missing.clone()]);
+        listener.look_once(&mut plot).expect("look");
+        assert_eq!(
+            plot.offers().expect("offers"),
+            std::slice::from_ref(&missing)
+        );
+        assert_eq!(holds(&listener), [missing], "until the Plot knows it");
+    }
+
+    #[test]
+    fn a_listener_waits_before_it_offers_and_forgets_what_is_too_old() {
+        let mut plot = MemoryPlot::new();
+        let listener = runner(Role::Listening, &[offer(1, 0)]);
+        listener.state().add(Held {
+            offer: offer(2, now_ms()),
+            since: Instant::now(),
+            copies: Copies::Here,
+        });
+        listener.look_once(&mut plot).expect("look");
+        assert_eq!(plot.offers().expect("offers"), []);
+        assert_eq!(holds(&listener).len(), 1, "the new one waits");
+    }
+
+    #[test]
+    fn an_owner_takes_offers_and_clears_the_board() {
+        let mut plot = MemoryPlot::new();
+        let left = offer(1, now_ms());
+        plot.leave(&left).expect("leave");
+        let shared = Arc::new(runner(Role::Owning, &[]));
+        shared.look_once(&mut plot).expect("look");
+        assert_eq!(holds(&shared), [left]);
+
+        let held = shared.state().held.pop_front().expect("held");
+        shared.state().settled.push(held.digest());
+        shared.look_once(&mut plot).expect("look");
+        assert_eq!(plot.offers().expect("offers"), []);
+        assert_eq!(holds(&shared), []);
+    }
+
+    #[test]
+    fn listeners_hear_what_the_owner_wants() {
+        let mut plot = MemoryPlot::new();
+        let wanted = Subscription::new("a", "1", "{}").expect("JSON");
+        let owner = runner(Role::Owning, &[]);
+        owner.state().notice = Some(BTreeSet::from([wanted.clone()]));
+        owner.look_once(&mut plot).expect("look");
+
+        let listener = runner(Role::Listening, &[]);
+        listener.look_once(&mut plot).expect("look");
+        assert_eq!(*listener.wanted.borrow(), BTreeSet::from([wanted]));
     }
 }
