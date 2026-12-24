@@ -8,7 +8,7 @@ use std::error::Error;
 
 use lenticel_core::AmbiguousPolicy;
 use lenticel_harness::RemotePlot;
-use lenticel_runner::{DiscordWorker, FailedEvent, Hooks, Program, run};
+use lenticel_runner::{Discord, FailedEvent, Hooks, Program, Worker, run};
 use tracing_subscriber::filter::LevelFilter;
 
 #[tokio::main]
@@ -26,14 +26,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let program = args
         .fold(Program::new(command), Program::arg)
         .hooked(&hooks)?;
-    let mut worker = DiscordWorker::new(program, std::fs::read_to_string(token)?.trim())
+    let mut bot = Discord::new(std::fs::read_to_string(token)?.trim());
+    if let (Ok(gateway), Ok(api)) = (env::var("DISCORD_GATEWAY"), env::var("DISCORD_API")) {
+        bot = bot.at(gateway, api);
+    }
+    let worker = Worker::new(program, bot)
         .on_ambiguity(AmbiguousPolicy::RetrySend)
         // Many kills can hit the same event.
         .max_attempts(20)
         .on_failure(FailedEvent::Stop);
-    if let (Ok(gateway), Ok(api)) = (env::var("DISCORD_GATEWAY"), env::var("DISCORD_API")) {
-        worker = worker.at(gateway, api);
-    }
     let stopped = run(&mut RemotePlot::connect(socket)?, &worker).await;
     Err(format!("{stopped:?}").into())
 }
