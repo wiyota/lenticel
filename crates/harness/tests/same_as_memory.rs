@@ -5,7 +5,7 @@
 use std::os::unix::net::UnixListener;
 use std::thread;
 
-use lenticel_conformance::{answers_like_memory, calls, passes_on_offers};
+use lenticel_conformance::{answers_like_memory, calls, claim_and_keep, passes_on_offers};
 use lenticel_core::MemoryPlot;
 use lenticel_harness::{RemotePlot, serve};
 use proptest::prelude::*;
@@ -23,7 +23,7 @@ fn remote() -> (RemotePlot, TempDir) {
 #[test]
 fn a_remote_board_passes_on_offers() {
     let (mut remote, _dir) = remote();
-    passes_on_offers(&mut remote);
+    passes_on_offers(&mut remote, claim_and_keep);
 }
 
 proptest! {

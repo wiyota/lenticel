@@ -13,7 +13,7 @@
 //! ```
 //!
 //! A [`Lease`](lenticel_core::Lease) has [`keeps_a_lease`], and a [`Board`](lenticel_core::Board)
-//! has [`passes_on_offers`].
+//! has [`{claim_and_keep, passes_on_offers}`].
 
 #![expect(clippy::expect_used, reason = "a failure here is a failed test")]
 
@@ -30,7 +30,7 @@ use proptest::prelude::*;
 mod board;
 mod lease;
 
-pub use board::passes_on_offers;
+pub use board::{claim_and_keep, passes_on_offers};
 pub use lease::keeps_a_lease;
 
 /// A store call in small numbers, so that random sequences often agree with the Plot's state.

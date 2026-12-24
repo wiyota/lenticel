@@ -6,20 +6,22 @@ use lenticel_core::{
     Arrival, Board, Identity, MOST_OFFERS, Offer, PlotStore, ReceivedEvent, UpstreamCursor,
 };
 
-/// Checks that `store`, a Plot that was never claimed and its board, passes events from any runner
-/// to the owner.
+/// Checks that `board`, that of a Plot that was never claimed, passes events from any runner to the
+/// owner.
+///
+/// `keep` has to claim the Plot and receive an event there, for example with [`claim_and_keep`].
 ///
 /// ```
-/// use lenticel_conformance::passes_on_offers;
+/// use lenticel_conformance::{claim_and_keep, passes_on_offers};
 /// use lenticel_core::MemoryPlot;
 ///
-/// passes_on_offers(&mut MemoryPlot::new());
+/// passes_on_offers(&mut MemoryPlot::new(), claim_and_keep);
 /// ```
 ///
 /// # Panics
 ///
 /// If the board does something else.
-pub fn passes_on_offers(store: &mut (impl PlotStore + Board)) {
+pub fn passes_on_offers<B: Board>(store: &mut B, keep: impl FnOnce(&mut B, &Arrival)) {
     assert_eq!(store.notice(), Ok(None), "nobody posted one");
     store.post(b"first").expect("an answer");
     store.post(b"second").expect("an answer");
@@ -37,13 +39,12 @@ pub fn passes_on_offers(store: &mut (impl PlotStore + Board)) {
 
     let names = [digest(1), digest(2)];
     assert_eq!(store.known(&names), Ok(BTreeSet::new()), "only offered");
-    let generation = store.claim().expect("claimed").generation();
-    let waiting = store.offers().expect("an answer").len();
-    assert_eq!(waiting, 2, "a claim takes no offers away");
     let cursor = UpstreamCursor::new(1, vec![1]);
     let event = ReceivedEvent::new(cursor, early.payload().to_vec());
     let arrival = Arrival::Named(event, early.identity());
-    let _new = store.receive(generation, &arrival).expect("kept");
+    keep(store, &arrival);
+    let waiting = store.offers().expect("an answer").len();
+    assert_eq!(waiting, 2, "the owner removes them itself");
     let known = BTreeSet::from([digest(2)]);
     assert_eq!(store.known(&names), Ok(known), "the Plot has it");
 
@@ -57,6 +58,16 @@ pub fn passes_on_offers(store: &mut (impl PlotStore + Board)) {
     }
     let most = store.offers().expect("an answer").len();
     assert_eq!(most, MOST_OFFERS, "no more than that");
+}
+
+/// Claims `plot` and has it keep the event `arrival`.
+///
+/// # Panics
+///
+/// If it does not.
+pub fn claim_and_keep(plot: &mut impl PlotStore, arrival: &Arrival) {
+    let generation = plot.claim().expect("claimed").generation();
+    let _new = plot.receive(generation, arrival).expect("kept");
 }
 
 fn numbered(number: usize) -> Offer {
