@@ -21,7 +21,7 @@ edges where it meets the outside world:
 
  Lenticel does not depend on a specific database. Any engine capable of
 single-partition conditional atomic writes can implement
-`lenticel_core::PlotStore`. OleaphDB implements `PlotStore` in one round trip
+`lenticel_core::PlotStore`. Oleaph DB implements `PlotStore` in one round trip
 without core storage changes via hash-tagged Plots and `Guarded::add_within`,
 and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
 
