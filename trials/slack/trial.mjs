@@ -16,6 +16,8 @@ const CONNECTION = range(process.env.CONNECTION ?? '4000-15000');
 const TAIL = Number(process.env.TAIL ?? 60_000);
 
 const here = dirname(fileURLToPath(import.meta.url));
+/** The app: app.mjs in Node.js, or any other command that runs one like it, such as "bun app.mjs". */
+const APP = process.env.APP?.split(' ') ?? ['node', join(here, 'app.mjs')];
 const chaos = new Chaos('slack', 'app: ready');
 const slack = IS_REAL ? new RealSlack() : new Slack(CONNECTION, join(chaos.out, 'tokens'));
 await slack.listen();
@@ -47,7 +49,7 @@ async function trial() {
 }
 try {
   const env = slack.url ? { SLACK_API: slack.url } : {};
-  const last = await Promise.race([trial(), chaos.run(slack.tokens, ['node', join(here, 'app.mjs')], env)]);
+  const last = await Promise.race([trial(), chaos.run(slack.tokens, APP, env)]);
   report(last, chaos, !IS_REAL && { commands, slack: slack.counts() });
 } finally {
   chaos.close();

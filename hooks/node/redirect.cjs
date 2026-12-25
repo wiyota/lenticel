@@ -32,14 +32,31 @@ function connectOptions(args) {
   return { options: { ...extra, port: list[0], host }, callback };
 }
 
-function redirect({ events, routes, onEventSocket, onRoutedSocket }) {
-  const eventRoutes = parse(events);
-  const otherRoutes = parse(routes);
+/**
+ * Which connections go to Lenticel, as in `LENTICEL_EVENTS` and `LENTICEL_ROUTES`.
+ *
+ * The returned function takes the name of a host and tells where its connections go, if that is Lenticel.
+ *
+ * @returns {((host?: string) => { address: { host: string, port: number }, bringsEvents: boolean } | undefined)
+ *   & { addresses: { host: string, port: number }[] }}
+ */
+function router(events, others) {
+  const routes = [
+    ...parse(events).map((route) => ({ ...route, bringsEvents: true })),
+    ...parse(others).map((route) => ({ ...route, bringsEvents: false })),
+  ];
+  const find = (host = '') => {
+    const asked = String(host).toLowerCase();
+    return routes.find((route) => route.matches(asked));
+  };
+  return Object.assign(find, { addresses: routes.map(({ address }) => address) });
+}
+
+/** @param {{ find: ReturnType<typeof router>, onEventSocket: Function, onRoutedSocket: Function }} options */
+function redirect({ find: findHost, onEventSocket, onRoutedSocket }) {
   const find = ({ host, servername }) => {
-    const asked = String(host ?? servername ?? '').toLowerCase();
-    const event = eventRoutes.find((route) => route.matches(asked));
-    const route = event ?? otherRoutes.find((other) => other.matches(asked));
-    return route && { address: route.address, announce: event ? onEventSocket : onRoutedSocket };
+    const route = findHost(host ?? servername);
+    return route && { address: route.address, announce: route.bringsEvents ? onEventSocket : onRoutedSocket };
   };
 
   const connect = net.Socket.prototype.connect;
@@ -78,4 +95,4 @@ function redirect({ events, routes, onEventSocket, onRoutedSocket }) {
   syncBuiltinESMExports();
 }
 
-module.exports = { redirect };
+module.exports = { redirect, router };

@@ -100,6 +100,8 @@ class Wakes {
 /** The connections on which the program asks for events. */
 class Polls {
   #isPoll;
+  /** Whether the program asks for its events this way at all. */
+  areExpected;
   /** The strand of the answer, by the connection that it comes on. */
   #strands = new WeakMap();
   #answers = 0;
@@ -109,6 +111,12 @@ class Polls {
   /** @param {string} [paths] as in `LENTICEL_POLLS` */
   constructor(paths) {
     this.#isPoll = parse(paths);
+    this.areExpected = Boolean(paths);
+  }
+
+  /** Whether `path` is one that the program asks for events at. */
+  isPoll(path) {
+    return this.#isPoll(`GET ${path}`);
   }
 
   /** The program sends `data` on `socket`. Returns whether that asks for events. */

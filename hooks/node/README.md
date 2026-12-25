@@ -1,13 +1,20 @@
 # @lenticel/node-preload
 
-Connects an unmodified Node.js program to Lenticel. The program needs no change, only environment
-variables:
+Connects an unmodified Node.js or Bun program to Lenticel. The program needs no change, only
+environment variables:
 
 ```sh
 NODE_OPTIONS="--require /lenticel/preload.cjs"
 LENTICEL_EVENTS="*.discord.gg=127.0.0.1:9100"
 LENTICEL_ROUTES="discord.com=127.0.0.1:9101"
 LENTICEL_CONTROL="127.0.0.1:9102"
+```
+
+Bun (1.5 or later) does not read `NODE_OPTIONS`. For it, set this too. The inner quotes belong to the
+value: they keep a path with spaces whole, and `bun run` and `bun install` working.
+
+```sh
+BUN_OPTIONS='"--preload=/lenticel/preload.cjs"'
 ```
 
 A program that asks for its events again and again, as with Telegram's `getUpdates`, does so on a
@@ -44,6 +51,25 @@ request for events belongs to no turn. The runner gives that one an empty answer
 because of the last answer, and still waits when the program asks again, is the loop itself, so the
 turn does not wait for it.
 
+## In Bun
+
+Node.js tells the preload of every promise, timer and socket (`async_hooks`). Bun does not, so there
+the preload works another way:
+
+- **Connections.** Besides `node:net` and `node:tls`, it replaces Bun's own clients: `fetch`,
+  `WebSocket`, and the versions of `ws`, `node-fetch`, `isomorphic-fetch` and `undici` that Bun puts
+  in the place of the packages.
+- **The end of a turn.** Calls that wait for something outside the program are counted until they
+  finish: timers, files, DNS, `zlib`, `crypto`, bodies of answers, child processes, `Bun.sql`,
+  `Bun.redis`, `Bun.$` and the like. Beyond that, each turn has an object that its code alone carries,
+  in its async context. Once the garbage collector finds that nothing holds the object any more, no
+  code of the turn can go on, and the turn is over.
+  [Tel and Mattern](https://doi.org/10.1145/151646.151647) showed that these are the same question. A
+  collection of the young objects alone nearly always answers it, in about half a millisecond.
+
+If the object is still held and nothing is being waited for, the turn ends after one second, as with
+promises in Node.js.
+
 ## Control protocol
 
 Lines of text over TCP. `<turn>` is any word. `<seed>` is 32 secret bytes in hexadecimal that are the
@@ -72,3 +98,13 @@ over the work.
 - Work that an earlier turn left waiting and that goes on for another reason than an event, such as
   a timer, still belongs to the turn that is open then.
 - Worker threads and child Node.js processes are not followed.
+
+In Bun also:
+
+- `Bun.fetch` and `Bun.connect` are not redirected; the global `fetch` is.
+- An executable made with `bun build --compile` does not load the preload.
+- Work that is not counted, such as that of a native addon, can end the turn early if it takes more
+  than a second.
+- With `LENTICEL_POLLS`, promises of the program's start that still go on after the first event count
+  as part of its turn.
+- `undici.request` does not follow `maxRedirections` on `LENTICEL_ROUTES` hosts.

@@ -42,16 +42,20 @@ impl Program {
         self
     }
 
-    /// Has a Node.js or Python program load `hooks`, beside what its `NODE_OPTIONS` and
-    /// `PYTHONPATH` name. Other programs do not mind.
+    /// Has a Node.js, Bun or Python program load `hooks`, beside what its `NODE_OPTIONS`,
+    /// `BUN_OPTIONS` and `PYTHONPATH` name. Other programs do not mind.
     ///
     /// # Errors
     ///
     /// If the path of the hooks cannot be in a `PYTHONPATH`.
     pub fn hooked(self, hooks: &Hooks) -> io::Result<Self> {
         let node = hooks.node_options(self.setting("NODE_OPTIONS").as_deref());
+        let bun = hooks.bun_options(self.setting("BUN_OPTIONS").as_deref());
         let python = hooks.python_path(self.setting("PYTHONPATH").as_deref())?;
-        Ok(self.env("NODE_OPTIONS", node).env("PYTHONPATH", python))
+        Ok(self
+            .env("NODE_OPTIONS", node)
+            .env("BUN_OPTIONS", bun)
+            .env("PYTHONPATH", python))
     }
 
     /// The environment variable `name` as the program would get it.

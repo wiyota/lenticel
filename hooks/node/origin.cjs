@@ -12,7 +12,9 @@ const START = /^[A-Z]+ [^\r\n]* HTTP\/1\.1\r\n/;
 /** The first line of `data`, if it starts an HTTP request. */
 function startIn(data) {
   // Characters and bytes are the same in latin1.
-  return START.exec(typeof data === 'string' ? data : data.latin1Slice(0, 16_384))?.[0];
+  if (typeof data === 'string') return START.exec(data)?.[0];
+  const start = Buffer.from(data.buffer, data.byteOffset, Math.min(data.byteLength, 16_384));
+  return START.exec(start.toString('latin1'))?.[0];
 }
 
 /** `data` with the header, if it starts an HTTP request. */
