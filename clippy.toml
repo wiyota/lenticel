@@ -11,4 +11,4 @@ too-many-arguments-threshold = 5
 cognitive-complexity-threshold = 15
 excessive-nesting-threshold = 4
 # Product names in prose, not Rust identifiers.
-doc-valid-idents = ["Lenticel", "Oleaph", "OleaphDB", "Pushpin", "WebSocket", "WebSockets", ".."]
+doc-valid-idents = ["Lenticel", "Oleaph", "Pushpin", "WebSocket", "WebSockets", ".."]

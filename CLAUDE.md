@@ -7,11 +7,11 @@
 - Lenticel is a storage-agnostic durable boundary runtime for disposable long-lived
   programs (containers).
 - **Dependency direction**: `lenticel-*` crates MUST NOT depend on `oleaph-*` crates.
-  Storage integration crosses the [`lenticel_core::PlotStore`] trait; OleaphDB
+  Storage integration crosses the [`lenticel_core::PlotStore`] trait; Oleaph DB
   depends on Lenticel and implements `PlotStore` (and consumes Lenticel's connection
   port for App outbound sockets).
 
-## Design principles (shared with OleaphDB)
+## Design principles (shared with Oleaph DB)
 
 - DRY: one definition per rule or state transition (`lenticel_core::decide_turn_replay`
   governs all effect journal lookups).

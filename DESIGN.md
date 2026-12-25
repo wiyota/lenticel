@@ -1,7 +1,7 @@
 # Lenticel: Architecture, Formal Foundations, and Implementer's Guide
 
 **Status:** Foundational Design & Reference Specification (v0.5 — Milestone-1 baseline)  
-**Target Audience:** Systems implementers and researchers working on Lenticel and OleaphDB
+**Target Audience:** Systems implementers and researchers working on Lenticel and Oleaph DB
 
 ---
 
@@ -24,7 +24,7 @@ Instead of making a container durable or deterministic over its lifetime, Lentic
 
 All durable state for one Worker—its data keys, its committed logical input cursor, its upstream connection session checkpoint, its uncommitted effect journal, and its monotonic owner generation—lives in one indivisible single-partition key group called a **Plot**.
 
-### Architectural Separation from OleaphDB
+### Architectural Separation from Oleaph DB
 
 Lenticel lives in its own repository and **never depends on `oleaph-*` crates**. All storage operations cross the narrow [`lenticel_core::PlotStore`](crates/core/src/plot.rs) trait:
 
@@ -47,7 +47,7 @@ Lenticel lives in its own repository and **never depends on `oleaph-*` crates**.
                      ┌─────────────────────┴─────────────────────┐
                      │                                           │
            ┌─────────┴──────────┐                     ┌──────────┴──────────┐
-           │ MemoryPlot / Mock  │                     │   OleaphDB Binding  │
+           │ MemoryPlot / Mock  │                     │  Oleaph DB Binding  │
            │ (Harness & Tests)  │                     │ (group::whole Plot  │
            └────────────────────┘                     │  + Guarded scripts) │
                                                       └─────────────────────┘
@@ -55,9 +55,9 @@ Lenticel lives in its own repository and **never depends on `oleaph-*` crates**.
 
 This direction of dependency yields three concrete benefits:
 
-1. **Zero core-storage changes in OleaphDB:** As detailed in §4, OleaphDB's existing unsplittable `group::whole` key layouts and shard-evaluated integer bounds checks (`Bounds::new` inside `Guarded`) suffice to implement `PlotStore` today.
+1. **Zero core-storage changes in Oleaph DB:** As detailed in §4, Oleaph DB's existing unsplittable `group::whole` key layouts and shard-evaluated integer bounds checks (`Bounds::new` inside `Guarded`) suffice to implement `PlotStore` today.
 2. **Code reuse across Option B and Option C:** `oleaph-http` can embed `lenticel-ws` directly to feed external WebSocket sessions into deterministic WebAssembly Apps (Option B), sharing 100% of protocol session/resume adapters with container Workers (Option C).
-3. **Standalone falsification and research evaluation:** All chaos tests, fault-injection harnesses, and protocol benchmarks run standalone against `MemoryPlot` or any `PlotStore` backend without coupling to OleaphDB's consensus build or `.ael` locks.
+3. **Standalone falsification and research evaluation:** All chaos tests, fault-injection harnesses, and protocol benchmarks run standalone against `MemoryPlot` or any `PlotStore` backend without coupling to Oleaph DB's consensus build or `.ael` locks.
 
 ---
 
@@ -260,15 +260,15 @@ If `commit_turn`, `execute_fenced`, `verify_generation`, `save_session_bootstrap
 
 **Amendment (2026-12-23): PostgreSQL comes before Redis**, because a [census](docs/data-census.md) of twelve programs found it far more often. The program keeps its own database, and the Plot lives there too (`lenticel-postgres`), so one transaction holds a turn's writes and its new position. The program needs no `Draft`: it sees its own writes because they run in that transaction.
 
-**Amendment (2026-12-23): a Redis beside the Plot gets a record of replies, not a `Draft`.** A program with its Plot in PostgreSQL often keeps cooldowns or a cache in Redis as well, and no transaction spans both. `lenticel-redis` therefore carries each command of a turn out at once, in a script that also stores its reply. When the turn runs again, the same command gets the stored reply: it is not carried out twice, and the program takes the same path as before. This works for every command that a script may call, without knowing what it does. Others can see the writes of a turn before it ends, as they could without Lenticel. The points below stay the plan for a Plot that itself lives in OleaphDB.
+**Amendment (2026-12-23): a Redis beside the Plot gets a record of replies, not a `Draft`.** A program with its Plot in PostgreSQL often keeps cooldowns or a cache in Redis as well, and no transaction spans both. `lenticel-redis` therefore carries each command of a turn out at once, in a script that also stores its reply. When the turn runs again, the same command gets the stored reply: it is not carried out twice, and the program takes the same path as before. This works for every command that a script may call, without knowing what it does. Others can see the writes of a turn before it ends, as they could without Lenticel. The points below stay the plan for a Plot that itself lives in Oleaph DB.
 
-**Amendment (2026-12-23): on OleaphDB the program's Redis data lies in the Plot, and a turn's writes wait in a draft.** `OleaphPlot::with_redis` runs each command in the runner, over what the shard holds and what the open turn wrote. The script that ends the turn stores its writes with the position, so nobody sees a write of a turn that may run again. Halfmoon ([SOSP 2023](https://doi.org/10.1145/3600006.3613154)) proves that a protocol must log either all reads or all writes *with visible effects*; here there are no such writes, and neither is logged. Between turns each command is one fenced script. This assumes that the program owns its data: others may read it, but not write it.
+**Amendment (2026-12-23): on Oleaph DB the program's Redis data lies in the Plot, and a turn's writes wait in a draft.** `OleaphPlot::with_redis` runs each command in the runner, over what the shard holds and what the open turn wrote. The script that ends the turn stores its writes with the position, so nobody sees a write of a turn that may run again. Halfmoon ([SOSP 2023](https://doi.org/10.1145/3600006.3613154)) proves that a protocol must log either all reads or all writes *with visible effects*; here there are no such writes, and neither is logged. Between turns each command is one fenced script. This assumes that the program owns its data: others may read it, but not write it.
 
 One input still differed when a turn ran again: the time. A cooldown that the first run found may have expired since, and the program then takes another path than the one its recorded requests came from. So the Plot keeps when a turn first ran, and a later run's commands go by a clock set back by the difference, as systems that replay whole processes also virtualize time ([OneBarrier, 2026](https://arxiv.org/abs/2608.14601)). A value that expires within the hour is kept with the next request's intent once the turn has read it, because the shard forgets it. What `SCAN` and `KEYS` list is not kept.
 
 - **RESP key wrapping:** Lenticel's local RESP Data port listens on a container-private Unix/loopback socket dedicated to `(worker_id, generation)` and rewrites every guest key `K` into the Worker's single Plot slot (`{<wid>}:kv:<K>`), eliminating both missing `AUTH` identity and multi-key `CROSSSLOT` failures.
 - **Rich Redis commands (`INCR`, `HSET`, `ZADD`, `LPUSH`, `EXPIRE`, `SET NX`):**
-  - **At Level 0 (and when idle between Level-1 turns) via `PlotStore::execute_fenced`:** `lenticel-resp` never bypasses `PlotStore` and never lowers rich commands into client-side read-then-put. It passes `FencedCommand::AddI64`, `FencedCommand::Write` (with `KeyExpiry`), or `FencedCommand::Native { protocol: "resp", args }` through `PlotStore::execute_fenced`, which wraps the native command in a fenced shard execution (`MULTI` → `INCRBY {<wid>}:__lenticel:gen 0 MIN <g> MAX <g>` → `<native command on {<wid>}:kv:K>` → `EXEC`). Every command OleaphDB's RESP engine supports works atomically.
+  - **At Level 0 (and when idle between Level-1 turns) via `PlotStore::execute_fenced`:** `lenticel-resp` never bypasses `PlotStore` and never lowers rich commands into client-side read-then-put. It passes `FencedCommand::AddI64`, `FencedCommand::Write` (with `KeyExpiry`), or `FencedCommand::Native { protocol: "resp", args }` through `PlotStore::execute_fenced`, which wraps the native command in a fenced shard execution (`MULTI` → `INCRBY {<wid>}:__lenticel:gen 0 MIN <g> MAX <g>` → `<native command on {<wid>}:kv:K>` → `EXEC`). Every command Oleaph DB's RESP engine supports works atomically.
   - **At Level 1 while a turn is open (serialized `&mut Draft`):** Both turn commands and any concurrent background-timer commands serialize against the single open `&mut Draft` + `PlotStore::read`. `Draft` carries `KeyExpiry` (`Persistent`, `AfterMs`, `AtUnixMs`) on `Put` and `Draft::incr_by`, implements an explicit lossless subset (strings with `EX`/`PX`/`EXAT`/`PXAT`/`NX`/`XX`, counters, and hashes), and **cleanly refuses unsupported commands** (`ERR command '<cmd>' is not supported inside a Lenticel Level-1 turn`). Experiment 2 measures command frequencies across real OSS programs to finalize the v1 `Draft` command set.
 
 ### Q7. How is a Worker isolated, given secrets, and charged?
@@ -287,17 +287,17 @@ In BFT namespaces (`crates/replication/bft`), independent operators cannot trust
 
 ---
 
-## 4. Binding Lenticel to OleaphDB (Verified Against `oleaph_storage::group`)
+## 4. Binding Lenticel to Oleaph DB (Verified Against `oleaph_storage::group`)
 
-Inspecting [`crates/storage/src/group.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/storage/src/group.rs) and [`crates/access/sdk/src/map.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/access/sdk/src/map.rs) in OleaphDB establishes the exact key-grouping rules required so shard splits never scatter a Worker's Plot.
+Inspecting [`crates/storage/src/group.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/storage/src/group.rs) and [`crates/access/sdk/src/map.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/access/sdk/src/map.rs) in Oleaph DB establishes the exact key-grouping rules required so shard splits never scatter a Worker's Plot.
 
-**Status (2026-12-23):** the crate `oleaph-lenticel` in the OleaphDB repository implements `PlotStore` with Layout A. It keeps three things differently from the first plan below: an event of the inbox has a key of its own (`{<wid>}:__lenticel:inbox`, place), a request's key is a hash of its slot, because a URI may be of any length, and every write after `claim` is decided by `PlotState` in the runner, so its script checks only the generation. `OleaphLease` there is the lease of §4.3. Layout B and native commands are not implemented.
+**Status (2026-12-23):** the crate `oleaph-lenticel` in the Oleaph DB repository implements `PlotStore` with Layout A. It keeps three things differently from the first plan below: an event of the inbox has a key of its own (`{<wid>}:__lenticel:inbox`, place), a request's key is a hash of its slot, because a URI may be of any length, and every write after `claim` is decided by `PlotState` in the runner, so its script checks only the generation. `OleaphLease` there is the lease of §4.3. Layout B and native commands are not implemented.
 
 ### 4.1 Unsplittable Key Layouts (`group::whole`)
 
 `oleaph_storage::group::whole(key)` protects **only two** key layouts from being divided by a shard split. Plain SDK maps (`Map::named(ns, "gen")`) begin with the map name rather than `group::MARK` (`0xFF`) or `app/<name>/\xFF`, so `group::whole` returns `None` and a shard split would scatter them.
 
-An OleaphDB `PlotStore` implementation MUST therefore use `Map::<Raw, Vec<u8>>::whole(namespace)` (raw namespace keys) formatted in one of OleaphDB's two unsplittable layouts:
+An Oleaph DB `PlotStore` implementation MUST therefore use `Map::<Raw, Vec<u8>>::whole(namespace)` (raw namespace keys) formatted in one of Oleaph DB's two unsplittable layouts:
 
 #### Layout A — Slotted Group Layout (Default, and Required for `lenticel-resp`)
 
@@ -321,9 +321,9 @@ Because `Slot::of` hashes the `{<wid>}` tag, all control keys and guest RESP key
 
 #### Layout B — App Plot Layout (For `lenticel-data` Native KV Co-existing with a Wasm App)
 
-Slotted Redis keys (`0xFF...`) and Wasm App spaces (`app/<app_name>/...`) are **disjoint key ranges** in OleaphDB: a Wasm App's default `Naming::Own` interface prepends `app/<app_name>/` to every key, whereas slotted keys outside `app/<app_name>/` are reachable from Wasm only via `Naming::Shared`.
+Slotted Redis keys (`0xFF...`) and Wasm App spaces (`app/<app_name>/...`) are **disjoint key ranges** in Oleaph DB: a Wasm App's default `Naming::Own` interface prepends `app/<app_name>/` to every key, whereas slotted keys outside `app/<app_name>/` are reachable from Wasm only via `Naming::Shared`.
 
-When a Worker uses `lenticel-data` (Native KV) with the explicit goal of migrating handlers into an App `<app_name>` with **zero data movement**, its `PlotStore` formats keys in OleaphDB's second unsplittable layout (`group::plot`):
+When a Worker uses `lenticel-data` (Native KV) with the explicit goal of migrating handlers into an App `<app_name>` with **zero data movement**, its `PlotStore` formats keys in Oleaph DB's second unsplittable layout (`group::plot`):
 
 ```text
 app/<app_name>/ | 0xFF (group::PLOT) | escaped("<wid>") | 0x00 0x01 | <oleaph-data key or __lenticel control suffix>
@@ -333,7 +333,7 @@ app/<app_name>/ | 0xFF (group::PLOT) | escaped("<wid>") | 0x00 0x01 | <oleaph-da
 
 ### 4.2 Verified Shard Scripts (`Direct::run`, `Bounds::new`, and Fence-First `claim`)
 
-Note that `oleaph_sdk::Db::run` discards per-operation `Answer` values (`Result<(), Error>`). To receive the newly incremented generation in 1 round trip without an extra read, the OleaphDB `PlotStore` adapter uses **`oleaph_client::Direct::run`** (which returns `Vec<oleaph_storage::Answer>`, yielding `Answer::Integer(g)` from `Op::Add`) or RESP `INCR {<wid>}:__lenticel:gen`, together with `oleaph_storage::Bounds::new(low, high) -> Option<Bounds>`:
+Note that `oleaph_sdk::Db::run` discards per-operation `Answer` values (`Result<(), Error>`). To receive the newly incremented generation in 1 round trip without an extra read, the Oleaph DB `PlotStore` adapter uses **`oleaph_client::Direct::run`** (which returns `Vec<oleaph_storage::Answer>`, yielding `Answer::Integer(g)` from `Op::Add`) or RESP `INCR {<wid>}:__lenticel:gen`, together with `oleaph_storage::Bounds::new(low, high) -> Option<Bounds>`:
 
 - **`PlotStore::claim()` (2 round trips, fence-first):**
   1. **Fence first (1 RTT):** Execute `Op::Add { key: gen_key, by: 1, within: Bounds::ANY }` via `Direct::run` (or RESP `INCR {<wid>}:__lenticel:gen`), atomically raising generation to `g` and returning `Answer::Integer(g)`. From this log index onward, every `< g` writer is fenced out.
@@ -365,7 +365,7 @@ Raft elections complete in under a second while cold container startup takes 1�
 
 **Losing only Discord.** A runner that still reaches the store but not Discord would renew its lease for ever and do nothing. So each runner opens a connection to the Gateway and to the API once per term and closes it again, and more often while one fails. An idle runner asks for the lease only while that works. The holder, after two failures in a row, *offers* the lease: it frees it for half a term, longer than the others wait between two asks, and takes it back unless another has it by then. The program goes on meanwhile; if another takes the lease, its claim fences this one. So nobody has to be told who reaches what: a lease that comes back means that no other machine does any better, and the program stays where it is while Discord is away for all. One needless handover is possible when Discord comes back during an offer. This is the rule that OmniPaxos (EuroSys 2023) and HoliPaxos (VLDB 2025) apply to partial partitions, that only a well-connected node may lead and a badly connected one does not compete, with Discord in the place of the quorum. The check opens a TCP connection only: it finds a broken path, not a Discord that is up and answers errors, which is the same for every machine.
 
-In OleaphDB the lease is the key `{<wid>}:__lenticel:lease`. It holds a random number that names the holder, and its lifetime is the term, counted by the shard's clock. `Op::Add { by: 0, within: Bounds::new(holder, holder) }` followed by `Op::Expire` renews it only for its holder; `Op::Put` with `When::Absent` takes it once it ended.
+In Oleaph DB the lease is the key `{<wid>}:__lenticel:lease`. It holds a random number that names the holder, and its lifetime is the term, counted by the shard's clock. `Op::Add { by: 0, within: Bounds::new(holder, holder) }` followed by `Op::Expire` renews it only for its holder; `Op::Put` with `When::Absent` takes it once it ended.
 
 ### 4.4 Shared Connection Port for Option B (Outbound Sockets → Wasm Apps)
 
@@ -387,7 +387,7 @@ Because Lenticel operates at socket boundaries rather than compiling guest code 
 Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP surfaces over the Worker's Plot:
 
 1. **Native Typed KV (`oleaph-data` over Layout B App Plots):** Enables zero-conversion progressive migration of handlers into Wasm Apps (§4.1 Layout B).
-2. **Native Graph (`oleaph-graph` / `Vgp`):** In [`crates/storage/src/group.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/storage/src/group.rs), `holds_partition(span, vgp)` places virtual graph partition `Vgp(n)` on the exact same shard as `Slot(n)`. Choosing `Vgp(Slot::of(b"{<wid>}").get())` co-locates the Worker's dedicated graph partition on the **exact same shard** as its Layout A Plot. Level 0 executes graph mutations fenced immediately; Level 1 pre-allocates vertex ID blocks and layers a `GraphDraft` (`added_nodes`, `added_edges`, `removed_edges`) over `neighbors` queries. Cross-`Vgp` edges use OleaphDB's two-phase `EdgeIntent` commit at turn end, fail-stopping and restarting the container under `g + 1` if contention aborts the commit.
+2. **Native Graph (`oleaph-graph` / `Vgp`):** In [`crates/storage/src/group.rs`](https://github.com/perforate-org/oleaph/blob/main/crates/storage/src/group.rs), `holds_partition(span, vgp)` places virtual graph partition `Vgp(n)` on the exact same shard as `Slot(n)`. Choosing `Vgp(Slot::of(b"{<wid>}").get())` co-locates the Worker's dedicated graph partition on the **exact same shard** as its Layout A Plot. Level 0 executes graph mutations fenced immediately; Level 1 pre-allocates vertex ID blocks and layers a `GraphDraft` (`added_nodes`, `added_edges`, `removed_edges`) over `neighbors` queries. Cross-`Vgp` edges use Oleaph DB's two-phase `EdgeIntent` commit at turn end, fail-stopping and restarting the container under `g + 1` if contention aborts the commit.
 3. **S3 Objects and Local MCP / Search (`oleaph-objects`, `oleaph-mcp`):** Provides fenced object storage and `remember` / `search` / `ask` RAG tools over local sockets for Python/TS AI agents.
 
 ---
@@ -400,7 +400,7 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
 
 - **Setup:** Unmodified `discord.js` v14 bot pointed at `lenticel-ws` + `lenticel-http` via config/env only. Run two distinct chaos schedules under live message traffic:
   - **Schedule 1a (Container kill):** `SIGKILL` only the guest Node container every 5–15 s while `lenticel-harness` stays up.
-  - **Schedule 1b (Full runner + container kill):** `lenticel-harness` runs `MemoryPlot` inside a **separate long-lived store daemon process over a local Unix domain socket** (so `MemoryPlot` outlives killed runners without waiting for Milestone 3's OleaphDB adapter) and `SIGKILL`s **both** the Lenticel runner process and the guest container—including right after session open/reset before any turn commits, while multiple events are queued, and while a timer turn is open—restarting a fresh Lenticel runner connected to the store socket.
+  - **Schedule 1b (Full runner + container kill):** `lenticel-harness` runs `MemoryPlot` inside a **separate long-lived store daemon process over a local Unix domain socket** (so `MemoryPlot` outlives killed runners without waiting for Milestone 3's Oleaph DB adapter) and `SIGKILL`s **both** the Lenticel runner process and the guest container—including right after session open/reset before any turn commits, while multiple events are queued, and while a timer turn is open—restarting a fresh Lenticel runner connected to the store socket.
 - **Measures:** Upstream Discord session drops / re-identifies, missed or duplicated inbound messages, warm-cache errors after `SessionBootstrap` replay, and lines of bot code changed (target: **0**).
 - **Results at a real Discord (2026-12-23, schedule 1b, [`trials/discord`](trials/discord)):** a small `discord.js` bot answers each message, edits the answer and adds a reaction, and sends a file with every fifth.
 
@@ -433,25 +433,25 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
 
 ### Experiments 4 & 5: Split-Brain Fencing (Including Claim Race) & 3-Node Commit Latency
 
-- **Experiment 4:** Pause `g1` (`SIGSTOP`) both mid-turn AND right between `g2`'s `claim` Step 1 (fence) and Step 2 (read) on a 3-node OleaphDB cluster; resume `g1` and verify **0 bytes** from `g1` apply and turn $N$ commits **at most once**.
-- **First results (2026-12-23, three OleaphDB nodes on one machine, simulated Discord, the bot of [`trials/discord`](trials/discord)):**
+- **Experiment 4:** Pause `g1` (`SIGSTOP`) both mid-turn AND right between `g2`'s `claim` Step 1 (fence) and Step 2 (read) on a 3-node Oleaph DB cluster; resume `g1` and verify **0 bytes** from `g1` apply and turn $N$ commits **at most once**.
+- **First results (2026-12-23, three Oleaph DB nodes on one machine, simulated Discord, the bot of [`trials/discord`](trials/discord)):**
   - The runner and the node that leads the shard were killed together, and a runner with another identity went on: 9 times during 50 messages. Every message was handled once.
   - A runner was stopped with `SIGSTOP`, another took over, and 1.5 s later the first went on: 3 times during 50 messages. Every message was handled once. One of the old runners had a turn open and stopped with `Superseded`; the other two had nothing to write, so they did not notice within 8 s.
   - With the lease of §4.3 (6 s) and `keep` on all three nodes, nobody started runners by hand. The active runner and the node that led the shard were killed together 8 times during 60 messages: every message was handled once, and the bot was ready elsewhere 5.3 to 6.3 s after the kill. An idle runner that was stopped with `SIGSTOP` until another had taken over killed its program within 25 ms of going on, 5 times of 5.
-  - The same at the real Discord (2026-12-24), with the bot's own data in OleaphDB: 100 messages while the active runner was killed with the leader (13 times), stopped (9) and paused (6). Every message was handled once.
-  - Three network namespaces, each with a node and a runner, and cuts of 12 s by `iptables` (2026-12-24). A runner that is cut off but alive found three faults that kills do not. Its `claim`, sent before the cut, applied after it and stopped the runner that had taken over, for good. It then kept from its old Discord connection events that the other had handled, so they were answered twice. And a runner that resumed the session while the Plot was out of reach lost what Discord sends again only once. Now a claim in OleaphDB applies only while its runner has the lease, `keep` claims again when it has the lease and was superseded, a session goes on after a claim only if the Plot is as the runner left it, and the Plot is asked before a program's first `Identify` connects it. After that every message was handled once: 280 with the runner cut off from the other nodes (12 cuts), 60 with it cut off from Discord (3 cuts).
+  - The same at the real Discord (2026-12-24), with the bot's own data in Oleaph DB: 100 messages while the active runner was killed with the leader (13 times), stopped (9) and paused (6). Every message was handled once.
+  - Three network namespaces, each with a node and a runner, and cuts of 12 s by `iptables` (2026-12-24). A runner that is cut off but alive found three faults that kills do not. Its `claim`, sent before the cut, applied after it and stopped the runner that had taken over, for good. It then kept from its old Discord connection events that the other had handled, so they were answered twice. And a runner that resumed the session while the Plot was out of reach lost what Discord sends again only once. Now a claim in Oleaph DB applies only while its runner has the lease, `keep` claims again when it has the lease and was superseded, a session goes on after a claim only if the Plot is as the runner left it, and the Plot is asked before a program's first `Identify` connects it. After that every message was handled once: 280 with the runner cut off from the other nodes (12 cuts), 60 with it cut off from Discord (3 cuts).
   - With offers (§4.3), cuts of 20 s from Discord only, 80 messages each, every message handled once: with one machine cut off, another took over in 3 of 3 cuts and was ready 11.6 to 12.0 s after the cut; with all three cut off, none did during 3 cuts.
-  - On three virtual machines in one data center, each with a node and a runner, at the real Discord (2026-12-24): 340 messages and 51 strikes, every message handled once. Median time until the bot was ready elsewhere: 6.2 s after `SIGKILL`, 1.6 s after `SIGTERM`, 6.9 s after `SIGSTOP`, 6.8 s after a reset of the machine, 6.5 s after a cut from the other machines, 6.0 s after a cut from everything, and 13.6 s after a cut from Discord only. The table is in `crates/access/lenticel/trials/discord` of the OleaphDB repository.
+  - On three virtual machines in one data center, each with a node and a runner, at the real Discord (2026-12-24): 340 messages and 51 strikes, every message handled once. Median time until the bot was ready elsewhere: 6.2 s after `SIGKILL`, 1.6 s after `SIGTERM`, 6.9 s after `SIGSTOP`, 6.8 s after a reset of the machine, 6.5 s after a cut from the other machines, 6.0 s after a cut from everything, and 13.6 s after a cut from Discord only. The table is in `crates/access/lenticel/trials/discord` of the Oleaph DB repository.
   - Still to do: a pause between the two steps of a claim, and machines far from each other.
 - **Experiment 5:** Benchmark direct `oleaph redis` vs. Lenticel Level 0 (fenced `MULTI`) vs. Lenticel Level 1 (1-RTT `commit_turn` collapsing $M$ writes) on 3 CFT nodes.
-- **The program's data on OleaphDB (2026-12-23, same setup; the runner and the shard's leader killed four times in each run):** a small bot counts each message in a string, a hash, a list and a sorted set.
+- **The program's data on Oleaph DB (2026-12-23, same setup; the runner and the shard's leader killed four times in each run):** a small bot counts each message in a string, a hash, a list and a sorted set.
 
   | Data kept in | Messages answered once | Count of messages |
   | --- | --- | --- |
-  | OleaphDB, through `with_redis` | 40 of 40 | 40 in all four |
+  | Oleaph DB, through `with_redis` | 40 of 40 | 40 in all four |
   | A plain Redis beside the Plot | 8 of 40, then stuck | 11 for the 8 answered |
 
-  Unmodified `sir-lancebot`, whose candy game keeps all its data in Redis, ran on OleaphDB with four kills, and the candies it counted equalled those it had taken away. A kill while it handled a reaction lost that turn: `discord.py` reports reactions only to messages in its memory, so the rerun asked for nothing and the turn was skipped, its writes with it. The bot misses such reactions after any restart.
+  Unmodified `sir-lancebot`, whose candy game keeps all its data in Redis, ran on Oleaph DB with four kills, and the candies it counted equalled those it had taken away. A kill while it handled a reaction lost that turn: `discord.py` reports reactions only to messages in its memory, so the rerun asked for nothing and the turn was skipped, its writes with it. The bot misses such reactions after any restart.
 
 ---
 
@@ -470,7 +470,7 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
 | `crates/redis` | `lenticel-redis` | **Implemented:** `RedisPort` wraps any `PlotStore` and serves the program in place of its Redis server; see [the crate's notes](crates/redis/README.md). Commands of a turn are recorded with their replies in Redis, and refused once a newer generation has claimed. |
 | `crates/tls` | `lenticel-tls` | **Implemented:** TLS settings that the ports share. |
 | `crates/runner` | `lenticel-runner` | **Implemented for a child process and Discord:** `run` starts the program, delivers one event at a time, commits each turn with its cursor, and kills, re-claims and restarts on any failure; an event that fails too often is skipped, or stops the runner if `Worker::on_failure` says so. `keep` does this on one of several machines, chosen by a `Lease` (§4.3). What a service needs of its own (how it is connected to, when it may forget an event, what the program finds in its place) is behind the `Source` and `Line` traits; Discord is the only one so far, and a `Worker` runs with any `Platform`. `Hooks` writes the preloads for Node.js and Python, which are built into the crate. Drafts stay empty until there is a Data port. Whole scope — Container supervisor (netns / OCI), socket wiring, one-turn-at-a-time coordinator, mandatory `SIGKILL` + fresh `claim()` (`g + 1`) on any `PlotError`. |
-| `crates/conformance` | `lenticel-conformance` | **Implemented:** random calls with which every `PlotStore` is tested against `MemoryPlot`, and a check for every `Lease`, also the one in the OleaphDB repository. |
+| `crates/conformance` | `lenticel-conformance` | **Implemented:** random calls with which every `PlotStore` is tested against `MemoryPlot`, and a check for every `Lease`, also the one in the Oleaph DB repository. |
 | `crates/harness` | `lenticel-harness` | **Store implemented:** `lenticel-plotd` serves a `MemoryPlot` over a Unix socket and `RemotePlot` is its `PlotStore` client, so the Plot outlives killed runners. Planned: chaos runner executing Experiments 1–5. |
 | `hooks/node` | `@lenticel/node-preload` | **Implemented** (`--require`): redirects connections to named hosts whatever library opens them, and answers over a control socket when a turn is over. Optional Node.js `--import` module tracking turn completion and background timer separation via `AsyncLocalStorage`. |
 | `hooks/python` | `lenticel-python-preload` | **Implemented** (`sitecustomize` on `PYTHONPATH`): the same for `asyncio` programs. Follows which callback caused which, because context variables cannot tell the event that woke a long-lived reader task. |
@@ -478,8 +478,8 @@ Beyond `lenticel-resp`, `lenticel-data` exposes local HTTP/JSON, S3, and MCP sur
 ### 6.2 Ordered Implementation Milestones
 
 1. **Milestone 1 — Falsification Prototype (`lenticel-ws` + `lenticel-http` + `hooks/*` + `lenticel-harness`):** Host `MemoryPlot` in `lenticel-harness`'s separate local-socket daemon process and run **Experiments 1 (1a & 1b runner kill), 2 (with Redis command census), and 3** with one active turn at a time.
-2. **Milestone 2 — Option B Integration in OleaphDB (`oleaph-http` → `lenticel-ws`):** Reuse `lenticel-ws` + durable `SessionBootstrap` / `UpstreamCursor` to deliver outbound WebSocket sessions to deterministic Wasm Apps.
-3. **Milestone 3 — OleaphDB `PlotStore` Adapter & Level 0 Worker (`lenticel-resp` + `Lease`):** Implement Layout A `group::key` + `Bounds::new` fenced `PlotStore` (2-step fence-first `claim`, atomic Level-0 RESP command pass-through) and run **Experiments 4 and 5**.
+2. **Milestone 2 — Option B Integration in Oleaph DB (`oleaph-http` → `lenticel-ws`):** Reuse `lenticel-ws` + durable `SessionBootstrap` / `UpstreamCursor` to deliver outbound WebSocket sessions to deterministic Wasm Apps.
+3. **Milestone 3 — Oleaph DB `PlotStore` Adapter & Level 0 Worker (`lenticel-resp` + `Lease`):** Implement Layout A `group::key` + `Bounds::new` fenced `PlotStore` (2-step fence-first `claim`, atomic Level-0 RESP command pass-through) and run **Experiments 4 and 5**.
 4. **Milestone 4 — Level 1 Turn Coordinator (`lenticel-runner`):** Ship serialized `Draft` execution (command set frozen from Exp 2), fingerprint-occurrence effect replay, `UnconsumedEffect` commit checks, `SIGKILL` + `g + 1` re-claim on failure, and ITF trace replay against [`specs/lenticel.qnt`](specs/lenticel.qnt).
 5. **Milestone 5 — Progressive Migration to Level 2 Apps (`lenticel-data` Layout B):** Route migrated events from `lenticel-ws` directly to Wasm Apps sharing Layout B (`app/<name>/\xFF<wid>`) Plots, or accessing Layout A slotted keys via `Naming::Shared`.
 
