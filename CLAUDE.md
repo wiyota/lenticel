@@ -44,7 +44,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace      # needs LENTICEL_TEST_POSTGRES=postgres://user:password@host/database
                             # and LENTICEL_TEST_REDIS=redis://host
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-(cd hooks/node && node --test)
+(cd hooks/node && node --test && bun test --timeout 6000)   # Bun 1.5 or later
 (cd hooks/python && python3 -m unittest discover -s tests)
 quint typecheck specs/lenticel.qnt && quint typecheck specs/redelivery.qnt && quint typecheck specs/listeners.qnt
 quint test --backend typescript specs/lenticel_test.qnt

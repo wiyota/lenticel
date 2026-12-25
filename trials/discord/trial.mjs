@@ -1,4 +1,4 @@
-// Runs bot.mjs under Lenticel at a real Discord, kills the runner at random moments, and
+// Runs bot.mjs under Lenticel at a simulated Discord or the real one, kills the runner at random moments, and
 // counts the answers. See README.md.
 import { spawn } from 'node:child_process';
 import { createWriteStream, mkdtempSync } from 'node:fs';
@@ -6,13 +6,17 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { TOKEN_FILE, call, makeChannel } from './api.mjs';
+import { Discord } from './discord.mjs';
 
 const COUNT = Number(process.env.COUNT ?? 30);
 /** Milliseconds between two messages. Discord takes 30 a minute from the webhooks of a channel. */
-const PACE = Number(process.env.PACE ?? 2100);
+const PACE = Number(process.env.PACE ?? (process.env.DISCORD === 'real' ? 2100 : 500));
+const range = (text) => text.split('-').map(Number);
 /** Shortest and longest life of a runner, in milliseconds. */
-const LIFE = (process.env.LIFE ?? '3000-9000').split('-').map(Number);
+const LIFE = range(process.env.LIFE ?? '3000-9000');
+/** The same for a connection to the simulated Discord. */
+const CONNECTION = range(process.env.CONNECTION ?? '4000-15000');
+const between = ([shortest, longest]) => shortest + Math.random() * (longest - shortest);
 /** How long to wait for the last answers. */
 const TAIL = Number(process.env.TAIL ?? 60_000);
 
@@ -20,6 +24,18 @@ const here = dirname(fileURLToPath(import.meta.url));
 const target = process.env.CARGO_TARGET_DIR ?? join(here, '../../target');
 const out = mkdtempSync(join(tmpdir(), 'lenticel-trial-'));
 const log = createWriteStream(join(out, 'runner.log'));
+/** The bot: bot.mjs in Node.js, or any other command that runs one like it, such as "bun bot.mjs". */
+const BOT = process.env.BOT?.split(' ') ?? ['node', join(here, 'bot.mjs')];
+
+let simulated;
+if (process.env.DISCORD !== 'real') {
+  process.env.DISCORD_TOKEN_FILE = join(out, 'token');
+  simulated = new Discord(process.env.DISCORD_TOKEN_FILE, () => between(CONNECTION));
+  await simulated.listen();
+  process.env.DISCORD_API = `http://${simulated.address}`;
+  process.env.DISCORD_GATEWAY = `ws://${simulated.address}`;
+}
+const { TOKEN_FILE, call, makeChannel } = await import('./api.mjs');
 
 /** The session begins when the bot first connects; what is said before is not in it. */
 let seenReady;
@@ -77,12 +93,10 @@ let state = 'running';
 let runner;
 async function keepRunning() {
   while (state !== 'stopped') {
-    runner = start(join(target, 'debug/examples/discord'), [socket, TOKEN_FILE, 'node', join(here, 'bot.mjs')]);
-    const [shortest, longest] = LIFE;
-    const life = shortest + Math.random() * (longest - shortest);
+    runner = start(join(target, 'debug/examples/discord'), [socket, TOKEN_FILE, ...BOT]);
     const ended = await Promise.race([
       runner.gone.then((code) => ({ code })),
-      ready.then(() => sleep(life)),
+      ready.then(() => sleep(between(LIFE))),
     ]);
     if (ended) {
       if (state === 'stopped') return;
@@ -120,6 +134,7 @@ try {
     unanswered: last.filter(({ answers }) => answers === 0).length,
     answeredTwice: last.filter(({ answers }) => answers > 1).length,
     kills,
+    discord: simulated?.counts,
     log: join(out, 'runner.log'),
   }, null, 2));
   if (wrong.length) console.log('wrong:', JSON.stringify(wrong));

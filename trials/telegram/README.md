@@ -11,6 +11,7 @@ MODE=kill node trial.mjs    # or MODE=pause: another runner takes over while the
 
 pip install -r requirements.txt
 BOT="python3 bot.py" node trial.mjs
+BOT="bun bot.mjs" node trial.mjs    # the first bot in Bun
 ```
 
 [`bot.mjs`](bot.mjs) uses [grammY](https://grammy.dev) and [`bot.py`](bot.py)
@@ -23,13 +24,15 @@ for updates when another one comes.
 
 ## Results
 
-2026-12-24, with 60 messages each:
+2026-12-24 (Bun: 2026-12-25), with 60 messages each:
 
 | Bot | | Runner lives | Killed or frozen | Unanswered | Answered twice |
 | --- | --- | --- | --- | --- | --- |
 | grammY | `kill` | 3–9 s | 4 | 0 | 0 |
 | grammY | `kill` | 1.5–4 s | 11 | 0 | 1 |
 | grammY | `pause` | 3–9 s | 3 | 0 | 0 |
+| grammY in Bun | `kill` | 3–9 s | 5 | 0 | 1 |
+| grammY in Bun | `pause` | 3–9 s | 3 | 0 | 0 |
 | python-telegram-bot | `kill` | 3–9 s | 4 | 0 | 0 |
 | python-telegram-bot | `kill` | 1.5–4 s | 11 | 0 | 2 |
 | python-telegram-bot | `pause` | 3–9 s | 3 | 0 | 0 |

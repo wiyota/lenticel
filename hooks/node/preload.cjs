@@ -1,5 +1,5 @@
-// Connects an unmodified Node.js program to Lenticel. Load it with
-// NODE_OPTIONS="--require /path/to/preload.cjs" and set:
+// Connects an unmodified Node.js or Bun program to Lenticel. Load it with
+// NODE_OPTIONS="--require /path/to/preload.cjs", or BUN_OPTIONS="--preload=/path/to/preload.cjs", and set:
 //
 //   LENTICEL_EVENTS   connections that bring events, e.g. "*.discord.gg=127.0.0.1:9100"
 //   LENTICEL_ROUTES   connections for everything else, e.g. "discord.com=127.0.0.1:9101"
@@ -12,17 +12,22 @@
 const { Socket } = require('node:net');
 
 const chance = require('./chance.cjs');
-const { redirect } = require('./redirect.cjs');
+const { redirect, router } = require('./redirect.cjs');
 const { Turns } = require('./turns.cjs');
 
+if (process.versions.bun && !Socket.prototype._writeGeneric) {
+  throw new Error(`lenticel: needs Bun 1.5 or later, this is ${process.versions.bun}`);
+}
 const turns = new Turns(process.env.LENTICEL_POLLS);
 turns.watch(Socket);
+const find = router(process.env.LENTICEL_EVENTS, process.env.LENTICEL_ROUTES);
 redirect({
-  events: process.env.LENTICEL_EVENTS,
-  routes: process.env.LENTICEL_ROUTES,
+  find,
   onEventSocket: (socket) => turns.follow(socket),
   onRoutedSocket: (socket) => turns.route(socket),
 });
+// Bun has clients of its own, which do not use sockets of `node:net`.
+if (process.versions.bun) require('./clients.cjs').redirect(find, turns);
 if (process.env.LENTICEL_CONTROL) {
   chance.install(() => turns.chance());
   require('./control.cjs').attach(process.env.LENTICEL_CONTROL, turns);

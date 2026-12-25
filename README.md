@@ -42,7 +42,7 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   and answers a rerun from the journal instead of sending them again.
 - [`crates/runner`](crates/runner): Runs one Discord bot, Slack app, Telegram or Twitch bot as a child
   process: one turn at a time, committed with its position, started again when it dies.
-- [`hooks/node`](hooks/node): Preload for Node.js programs. Points their connections at
+- [`hooks/node`](hooks/node): Preload for Node.js and Bun programs. Points their connections at
   Lenticel and tells when a turn is over.
 - [`hooks/python`](hooks/python): The same for asyncio programs in Python.
 - [`crates/postgres`](crates/postgres): Data port. Keeps the Plot in the program's own

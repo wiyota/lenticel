@@ -14,8 +14,11 @@ macro_rules! files {
 
 /// Name below `hooks` and content of each file that a program loads.
 const FILES: &[(&str, &str)] = files![
+    "node/calls.cjs",
     "node/chance.cjs",
+    "node/clients.cjs",
     "node/control.cjs",
+    "node/hooks.cjs",
     "node/origin.cjs",
     "node/polls.cjs",
     "node/preload.cjs",
@@ -31,7 +34,7 @@ const FILES: &[(&str, &str)] = files![
     "python/sitecustomize.py",
 ];
 
-/// The hooks for Node.js and Python, as files on this machine.
+/// The hooks for Node.js, Bun and Python, as files on this machine.
 ///
 /// They come with this crate, so they always match the runner.
 #[derive(Debug, Clone)]
@@ -61,7 +64,19 @@ impl Hooks {
 
     /// `NODE_OPTIONS` that load the hook before what `others` name.
     pub(crate) fn node_options(&self, others: Option<&OsStr>) -> OsString {
-        let mut options = OsString::from("--require \"");
+        self.options("--require \"", others)
+    }
+
+    /// `BUN_OPTIONS` that load the hook before what `others` name.
+    ///
+    /// Bun wants the quotes around the whole option, and takes the path for its own argument if a
+    /// space is before it.
+    pub(crate) fn bun_options(&self, others: Option<&OsStr>) -> OsString {
+        self.options("\"--preload=", others)
+    }
+
+    fn options(&self, load: &str, others: Option<&OsStr>) -> OsString {
+        let mut options = OsString::from(load);
         options.push(self.dir.join("node/preload.cjs"));
         options.push("\"");
         if let Some(others) = others {
@@ -122,6 +137,10 @@ mod tests {
             OsStr::new(&format!(
                 "--require \"{at}/node/preload.cjs\" --no-warnings"
             ))
+        );
+        assert_eq!(
+            hooks.bun_options(Some(OsStr::new("--smol"))),
+            OsStr::new(&format!("\"--preload={at}/node/preload.cjs\" --smol"))
         );
         let path = hooks.python_path(Some(OsStr::new("/a:/b")));
         assert_eq!(

@@ -55,6 +55,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+      - name: Tests of the runner with Bun in the place of Node.js
+        run: |
+          npm install --global bun@1.5.0
+          mkdir "$RUNNER_TEMP/bun"
+          ln -s "$(command -v bun)" "$RUNNER_TEMP/bun/node"
+          PATH="$RUNNER_TEMP/bun:$PATH" cargo test -p lenticel-runner
       - name: Documentation
         env:
           RUSTDOCFLAGS: -D warnings
@@ -74,6 +80,17 @@ jobs:
       - name: Tests
         working-directory: hooks/node
         run: node --test
+
+  hooks-bun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Bun
+        run: npm install --global bun@1.5.0
+      - name: Tests
+        working-directory: hooks/node
+        run: bun test --timeout 6000
 
   hooks-python:
     runs-on: ubuntu-latest

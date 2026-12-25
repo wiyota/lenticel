@@ -5,27 +5,14 @@ const { execFile } = require('node:child_process');
 const { createServer } = require('node:http');
 const net = require('node:net');
 const { once } = require('node:events');
-const path = require('node:path');
 const { test } = require('node:test');
 const { promisify } = require('node:util');
-const { setTimeout: sleep } = require('node:timers/promises');
 
 const chance = require('../chance.cjs');
-const { Turns } = require('../turns.cjs');
-
-const turns = new Turns();
-turns.watch(net.Socket);
-
-/** Runs `handler` as if `event` arrived in a turn; resolves to when it was found to be over. */
-async function turn(id, handler, seed) {
-  const socket = { listeners: handler, push(data) { this.listeners(data); } };
-  turns.follow(socket);
-  turns.begin(id, seed);
-  const start = performance.now();
-  socket.push('event');
-  await new Promise((done) => turns.whenIdle(id, done));
-  return performance.now() - start;
-}
+const { ofBackground } = require('../origin.cjs');
+const { run, turn, turns } = require('./helpers.cjs');
+// As in a program, which starts after the preload.
+const { setTimeout: sleep } = require('node:timers/promises');
 
 test('a turn lasts until everything it started is over', async () => {
   const seen = [];
@@ -136,18 +123,6 @@ test('a turn does not wait for a timer that is far away', async () => {
   assert.ok(took < 100, `${took} ms`);
 });
 
-/** Runs a program with the preload and returns what it printed. */
-async function run(source, env) {
-  const child = execFile(process.execPath, ['--input-type=module', '-e', source], {
-    env: { ...process.env, ...env, NODE_OPTIONS: `--require ${path.join(__dirname, '../preload.cjs')}` },
-  });
-  let output = '';
-  child.stdout.on('data', (chunk) => { output += chunk; });
-  child.stderr.on('data', (chunk) => { output += chunk; });
-  await once(child, 'close');
-  return output.trim();
-}
-
 test('an event draws the same random values again', async () => {
   const crypto = require('node:crypto');
   chance.install(() => turns.chance());
@@ -241,6 +216,12 @@ test('the runner learns over the control socket when a turn is over', async () =
   assert.equal(await printed, 'handled 1\nhandled 2');
   events.close();
   control.close();
+});
+
+test('parts of a body are sent as they are, however short', () => {
+  const part = Buffer.from('xt');
+  assert.equal(ofBackground(part), part);
+  assert.equal(String(ofBackground(Buffer.from('GET / HTTP/1.1\r\n'))), 'GET / HTTP/1.1\r\nlenticel-turn: none\r\n');
 });
 
 test('a request says if no event caused it', async () => {

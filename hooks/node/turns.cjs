@@ -1,35 +1,13 @@
 // Knows which asynchronous work belongs to the current turn, and when it is over.
 'use strict';
 
-const { AsyncLocalStorage, AsyncResource, createHook, executionAsyncId } = require('node:async_hooks');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 const { Chance } = require('./chance.cjs');
 const { ofBackground, ofBackgroundMany } = require('./origin.cjs');
-const { Polls, Wakes, isLater } = require('./polls.cjs');
-
-// Work that ends by itself, by the hook that tells its end. Sockets, servers and
-// the like are left out: they stay open after the turn that happened to create them.
-const ENDS_WITH_CALLBACK = new Set([
-  'PROMISE', 'Timeout', 'Immediate', 'TickObject', 'Microtask',
-  'TCPCONNECTWRAP', 'PIPECONNECTWRAP', 'GETADDRINFOREQWRAP', 'GETNAMEINFOREQWRAP', 'QUERYWRAP',
-  'FSREQCALLBACK', 'FSREQPROMISE',
-]);
-/** The same, but only if the program did not wait for the result on the spot. */
-const CRYPTO = new Set([
-  'PBKDF2REQUEST', 'KEYPAIRGENREQUEST', 'RANDOMBYTESREQUEST', 'SCRYPTREQUEST', 'SIGNREQUEST',
-]);
-
-/**
- * Whether the turn has to wait for this work.
- *
- * A promise counts only if it waits for another one, as `await` and `then`
- * create them. One that nobody waits for says nothing: queues, for example,
- * keep a promise ready for a next user who may never come.
- */
-function isCounted(type, trigger) {
-  if (type === 'PROMISE') return trigger !== executionAsyncId();
-  return type === 'PROCESSWRAP' || ENDS_WITH_CALLBACK.has(type) || CRYPTO.has(type);
-}
+const { Polls, isLater } = require('./polls.cjs');
+// Bun does not tell about promises, so there it takes other means.
+const { Work } = process.versions.bun ? require('./calls.cjs') : require('./hooks.cjs');
 
 /** Node.js reports a cleared timer only when the event loop turns, so a waiting turn turns it. */
 const POLL_MS = 5;
@@ -56,6 +34,8 @@ function partOf({ type, timer, job }) {
   if (timer === null) return Part.BUSY;
   // A timer that repeats or was unref'd is background work.
   if (timer._repeat != null || timer.hasRef?.() === false) return Part.BACKGROUND;
+  // Bun does not tell about a cleared one.
+  if (timer._destroyed) return Part.BACKGROUND;
   // So is a long one: libraries set many as timeouts. Code that awaits one is still waiting.
   return timer._idleTimeout > LONGEST_SLEEP_MS ? Part.BACKGROUND : Part.BUSY;
 }
@@ -106,8 +86,11 @@ class Turn {
     if (this.#asking.delete(socket)) this.#lastActive = performance.now();
   }
 
-  /** @param {Polls} polls */
-  isIdle(polls) {
+  /**
+   * @param {Polls} polls
+   * @param {(turn: Turn) => boolean} isHeld whether code of the turn waits for something not told here
+   */
+  isIdle(polls, isHeld = () => false) {
     if (this.#asking.size > 0) return false;
     let isWaiting = false;
     for (const work of this.#pending.values()) {
@@ -115,6 +98,7 @@ class Turn {
       if (part === Part.BUSY) return false;
       isWaiting ||= part === Part.WAITING && !polls.isWaitingIn(work.strand);
     }
+    isWaiting ||= isHeld(this);
     return !isWaiting || performance.now() - this.#lastActive >= PATIENCE_MS;
   }
 }
@@ -133,105 +117,12 @@ class Turns {
   /** Work caused by events outside of a turn, such as the program's start, has no turn. */
   #current = null;
   #polls;
-  /** What caused each callback that is running, the innermost last. */
-  #running = [];
-  /** What `Promise.race` and `Promise.any` wait for, by the promise they returned. */
-  #races = new Map();
-  /** The promises of the race that is starting, its own first. */
-  #starting = null;
+  #work;
 
   /** @param {string} [polls] the paths at which the program asks for events, as in `LENTICEL_POLLS` */
   constructor(polls) {
     this.#polls = new Polls(polls);
-    if (polls) this.#followWakes();
-    const finished = (id) => this.#finished(id);
-    createHook({
-      init: (id, type, trigger, resource) => {
-        const turn = this.#cause();
-        if (!turn) return;
-        if (type === 'PROMISE') this.#starting?.push(id);
-        if (!isCounted(type, trigger)) return;
-        this.#owners.set(id, turn);
-        turn.started(id, {
-          type,
-          strand: this.#context.getStore(),
-          timer: type === 'Timeout' ? resource : null,
-          job: CRYPTO.has(type) ? new WeakRef(resource) : null,
-        });
-      },
-      after: (id) => {
-        const type = this.#owners.get(id)?.typeOf(id);
-        if (ENDS_WITH_CALLBACK.has(type) || CRYPTO.has(type)) finished(id);
-      },
-      promiseResolve: (id) => {
-        finished(id);
-        this.#races.get(id)?.forEach(finished);
-        this.#races.delete(id);
-      },
-      destroy: (id) => {
-        finished(id);
-        this.#races.delete(id);
-      },
-    }).enable();
-    this.#watchRaces();
-  }
-
-  /** A race waits for its first promise only, however long the others take. */
-  #watchRaces() {
-    const turns = this;
-    for (const name of ['race', 'any']) {
-      const start = Promise[name];
-      Promise[name] = { [name](...args) {
-        const outer = turns.#starting;
-        turns.#starting = [];
-        try {
-          return start.apply(this, args);
-        } finally {
-          const [race, ...waits] = turns.#starting;
-          if (race !== undefined) turns.#races.set(race, waits);
-          turns.#starting = outer;
-        }
-      } }[name];
-    }
-  }
-
-  /**
-   * Has code that waited for events belong to those that made it go on.
-   *
-   * It may wait for a promise, or have its own context restored as they arrive, as clients of HTTP do.
-   */
-  #followWakes() {
-    const wakes = new Wakes();
-    createHook({
-      init(id, type, trigger) {
-        if (type === 'PROMISE' && trigger !== executionAsyncId()) wakes.waits(id, trigger);
-      },
-      promiseResolve: (id) => wakes.settled(id, this.#context.getStore()),
-      before: (id) => {
-        const strand = wakes.begins(id) ?? this.#running.at(-1);
-        if (isLater(strand, this.#context.getStore())) this.#context.enterWith(strand);
-        const cause = this.#context.getStore();
-        for (const wait of wakes.above(id)) this.#owners.get(wait)?.passes(wait, cause);
-        this.#running.push(cause);
-      },
-      after: (id) => {
-        this.#running.pop();
-        wakes.ends(id);
-      },
-      destroy: (id) => wakes.forget(id),
-    }).enable();
-    // Since Node.js 24 this restores the context only after the hook above.
-    const turns = this;
-    const { runInAsyncScope } = AsyncResource.prototype;
-    AsyncResource.prototype.runInAsyncScope = function lenticelRun(callback, self, ...args) {
-      const strand = turns.#running.at(-1);
-      return runInAsyncScope.call(this, () => {
-        const run = () => callback.apply(self, args);
-        return isLater(strand, turns.#context.getStore()) ? turns.#context.run(strand, run) : run();
-      });
-    };
-    // Nothing that runs then ends as usual.
-    process.on('uncaughtExceptionMonitor', () => { this.#running = []; });
+    this.#work = new Work(this, this.#context, this.#polls);
   }
 
   /**
@@ -240,17 +131,60 @@ class Turns {
    * What an earlier turn left waiting goes on because of a later event, so it
    * is part of the turn that is open now.
    */
-  #cause() {
-    return this.#context.getStore() && this.#current;
+  cause() {
+    return this.#work.isCause(this.#context.getStore()) ? this.#current : null;
   }
 
   /** The random values of the turn whose code is running. */
   chance() {
-    return this.#cause()?.chance;
+    return this.cause()?.chance;
+  }
+
+  /** `turn` has to wait for `work`, until `finished` is called with the same `id`. */
+  started(turn, id, work) {
+    this.#owners.set(id, turn);
+    turn.started(id, work);
+  }
+
+  finished(id) {
+    const turn = this.#owners.get(id);
+    if (!turn) return;
+    this.#owners.delete(id);
+    turn.finished(id);
+    this.#check(turn);
+  }
+
+  typeOf(id) {
+    return this.#owners.get(id)?.typeOf(id);
+  }
+
+  /** The unfinished work `id` goes on because of `strand`, though it still waits. */
+  passes(id, strand) {
+    this.#owners.get(id)?.passes(id, strand);
+  }
+
+  /**
+   * Follows a request that is not made through a `Socket`.
+   *
+   * @template T
+   * @param {{ path: string, isRouted: boolean }} request `isRouted` if it goes to Lenticel
+   * @param {(isOfBackground: boolean) => Promise<T>} send tells Lenticel if no event caused it
+   */
+  request({ path, isRouted }, send) {
+    const key = {};
+    if (isRouted && this.#polls.sends(key, `GET ${path} HTTP/1.1\r\n`)) {
+      this.#work.polls();
+      return send(false).then((answer) => {
+        this.#work.arrive(this.#polls.answer(key), () => {});
+        return answer;
+      });
+    }
+    return this.#work.counted(() => send(isRouted && !this.cause()));
   }
 
   /** Watches all other connections that the program opens: a request lasts until data comes back. */
   watch(Socket) {
+    this.#work.watch(Socket);
     const turns = this;
     const { _writeGeneric: write, push, _destroy: destroy } = Socket.prototype;
     const answered = (socket) => {
@@ -268,7 +202,7 @@ class Turns {
         answered(this);
         return write.call(this, isMany, data, ...args);
       }
-      const turn = turns.#cause();
+      const turn = turns.cause();
       if (!turn && turns.#routed.has(this)) {
         return write.call(this, isMany, isMany ? ofBackgroundMany(data) : ofBackground(data), ...args);
       }
@@ -282,26 +216,16 @@ class Turns {
     };
     Socket.prototype.push = function lenticelPush(...args) {
       const events = turns.#polls.answer(this);
-      if (events) return turns.#arrive(events, () => push.apply(this, args));
+      if (events) return turns.#work.arrive(events, () => push.apply(this, args));
       // What the program does with the answer belongs to the turn that asked.
       const strand = answered(this);
       if (!strand) return push.apply(this, args);
-      return turns.#context.run(strand, () => push.apply(this, args));
+      return turns.#context.run(turns.#work.resumed(strand), () => push.apply(this, args));
     };
     Socket.prototype._destroy = function lenticelDestroy(...args) {
       answered(this);
       return destroy.apply(this, args);
     };
-  }
-
-  /** Runs `receive`, which hands the events of `strand` to the program. */
-  #arrive(strand, receive) {
-    this.#running.push(strand);
-    try {
-      return this.#context.run(strand, receive);
-    } finally {
-      this.#running.pop();
-    }
   }
 
   /** `socket` carries requests to Lenticel, which has to know those that belong to no turn. */
@@ -312,12 +236,36 @@ class Turns {
   /** Everything that `socket` receives from now on belongs to the turn open at that moment. */
   follow(socket) {
     this.#sources.add(socket);
+    const turns = this;
     const { push } = socket;
-    const context = this.#context;
-    const current = () => this.#current;
     socket.push = function lenticelPush(...args) {
-      return context.run(current(), () => push.apply(this, args));
+      return turns.receive(() => push.apply(this, args));
     };
+  }
+
+  /** Starts something that may stay after the turn that caused it, such as a connection. */
+  lasting(start) {
+    return this.#work.lasting(start);
+  }
+
+  /** Runs `react` because of something that `lasting` started. */
+  reacts(react) {
+    return this.#work.reacts(react);
+  }
+
+  /** From now on the running code belongs to the open turn, because it got an event. */
+  enterEvent() {
+    this.#context.enterWith(this.#current && this.#work.strandOf(this.#current));
+  }
+
+  /** The same for code that runs because of something that `lasting` started. */
+  enterReaction() {
+    this.#context.enterWith(this.#work.resumed(this.#context.getStore()));
+  }
+
+  /** Runs `deliver`, which hands an event to the program, as part of the open turn. */
+  receive(deliver) {
+    return this.#context.run(this.#current && this.#work.strandOf(this.#current), deliver);
   }
 
   begin(id, seed) {
@@ -329,15 +277,8 @@ class Turns {
     const turn = this.#current;
     if (turn?.id !== id) return;
     turn.waiter = done;
+    this.#work.waits(turn);
     turn.poll ??= this.#context.exit(() => setInterval(() => this.#check(turn), POLL_MS));
-    this.#check(turn);
-  }
-
-  #finished(id) {
-    const turn = this.#owners.get(id);
-    if (!turn) return;
-    this.#owners.delete(id);
-    turn.finished(id);
     this.#check(turn);
   }
 
@@ -345,7 +286,7 @@ class Turns {
     if (!turn.waiter || !turn.isIdle(this.#polls)) return;
     // Something may still start in the same round of the event loop.
     this.#context.exit(() => setImmediate(() => {
-      if (!turn.waiter || !turn.isIdle(this.#polls)) return;
+      if (!turn.waiter || !turn.isIdle(this.#polls, (held) => this.#work.isHeld(held))) return;
       const { waiter } = turn;
       turn.waiter = null;
       clearInterval(turn.poll);

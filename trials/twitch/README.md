@@ -14,6 +14,7 @@ MODE=kill node trial.mjs    # or MODE=pause: a runner is frozen for four seconds
 
 pip install -r requirements.txt
 BOT="python3 bot.py" node trial.mjs
+BOT="bun bot.mjs" node trial.mjs    # the first bot in Bun
 ```
 
 [`bot.mjs`](bot.mjs) uses [Twurple](https://twurple.js.org) and [`bot.py`](bot.py)
@@ -26,13 +27,15 @@ that talk back or stay without a subscription, and allows three sessions.
 
 ## Results
 
-2026-12-24, with 60 events each:
+2026-12-24 (Bun: 2026-12-25), with 60 events each:
 
 | Bot | Runners | | A runner lives | Killed or frozen | Unanswered | Answered twice |
 | --- | --- | --- | --- | --- | --- | --- |
 | Twurple | 3 | `kill` | 3–9 s | 6 | 0 | 0 |
 | Twurple | 3 | `kill` | 1.5–4 s | 13 | 0 | 0 |
 | Twurple | 3 | `pause` | 5–9 s | 3 | 0 | 0 |
+| Twurple in Bun | 3 | `kill` | 3–9 s | 5 | 0 | 0 |
+| Twurple in Bun | 3 | `pause` | 5–9 s | 3 | 0 | 0 |
 | TwitchIO | 3 | `kill` | 3–9 s | 5 | 0 | 0 |
 | TwitchIO | 3 | `kill` | 1.5–4 s | 10 | 0 | 0 |
 | TwitchIO | 3 | `pause` | 5–9 s | 3 | 0 | 0 |

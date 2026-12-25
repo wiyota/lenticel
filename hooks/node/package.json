@@ -2,10 +2,10 @@
   "name": "@lenticel/node-preload",
   "version": "0.0.1",
   "private": true,
-  "description": "Connects an unmodified Node.js program to Lenticel and tells when a turn is over.",
+  "description": "Connects an unmodified Node.js or Bun program to Lenticel and tells when a turn is over.",
   "license": "MIT OR Apache-2.0",
   "repository": "github:wiyota/lenticel",
   "main": "preload.cjs",
-  "engines": { "node": ">=22" },
+  "engines": { "bun": ">=1.5", "node": ">=22" },
   "scripts": { "test": "node --test" }
 }
