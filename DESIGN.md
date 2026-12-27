@@ -279,11 +279,11 @@ One input still differed when a turn ran again: the time. A cooldown that the fi
 - **Host-side secret custody:** Container receives opaque placeholder tokens (`DISCORD_TOKEN=lenticel-secret-ref:discord`); Connection and Effect ports inject real credentials on the host only toward allowlisted destinations (enforcing `oleaph-http`'s private-IP SSRF rules).
 - **Resource limits & billing:** Enforced via cgroup v2 (`cpu.max`, `memory.max`, `pids.max`) and billed on `(vcpu_ram_tier × active_lease_seconds) + egress_bytes + plot_ops`.
 
-### Q8. Can this extend to BFT namespaces?
+### Q8. Can this extend to BFT spaces?
 
 **Ruling: Keep v1 strictly CFT; preserve the narrow `PlotStore` boundary for future TEE or zkTLS attestation.**
 
-In BFT namespaces (`crates/replication/bft`), independent operators cannot trust one host's unverified external I/O claims. Future BFT support wraps Lenticel's ports in an attested TEE enclave (Oasis ROFL model) signing `PlotStore` batches, or attaches MPC-TLS/zkTLS transcript proofs (DECO) to Effect records, without altering guest containers or turn semantics.
+In BFT spaces (`crates/replication/bft`), independent operators cannot trust one host's unverified external I/O claims. Future BFT support wraps Lenticel's ports in an attested TEE enclave (Oasis ROFL model) signing `PlotStore` batches, or attaches MPC-TLS/zkTLS transcript proofs (DECO) to Effect records, without altering guest containers or turn semantics.
 
 ---
 
@@ -297,7 +297,7 @@ Inspecting [`crates/storage/src/group.rs`](https://github.com/perforate-org/olea
 
 `oleaph_storage::group::whole(key)` protects **only two** key layouts from being divided by a shard split. Plain SDK maps (`Map::named(ns, "gen")`) begin with the map name rather than `group::MARK` (`0xFF`) or `app/<name>/\xFF`, so `group::whole` returns `None` and a shard split would scatter them.
 
-An Oleaph DB `PlotStore` implementation MUST therefore use `Map::<Raw, Vec<u8>>::whole(namespace)` (raw namespace keys) formatted in one of Oleaph DB's two unsplittable layouts:
+An Oleaph DB `PlotStore` implementation MUST therefore use `Map::<Raw, Vec<u8>>::whole(space)` (raw space keys) formatted in one of Oleaph DB's two unsplittable layouts:
 
 #### Layout A — Slotted Group Layout (Default, and Required for `lenticel-resp`)
 
