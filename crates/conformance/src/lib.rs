@@ -13,24 +13,28 @@
 //! ```
 //!
 //! A [`Lease`](lenticel_core::Lease) has [`keeps_a_lease`], and a [`Board`](lenticel_core::Board)
-//! has [`passes_on_offers`].
+//! has [`passes_on_offers`]. A store that also takes [`Jobs`](lenticel_core::Jobs) has
+//! [`does_jobs_like_memory`].
 
 #![expect(clippy::expect_used, reason = "a failure here is a failed test")]
 
 use std::collections::BTreeSet;
+use std::fmt::Debug;
 
 use lenticel_core::{
     Arrival, CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, FailureKind,
-    FencedCommand, Generation, Identity, InputPos, KeyExpiry, MemoryPlot, PlotStore, ReceivedEvent,
-    RecordedOutcome, RecordedResponse, SessionBootstrap, TurnCommit, TurnId, TurnOrigin,
-    TurnTrigger, UpstreamCursor, WriteOp,
+    FencedCommand, Generation, Identity, InputPos, JobEnd, KeyExpiry, MemoryPlot, PlotStore,
+    ReceivedEvent, RecordedOutcome, RecordedResponse, SessionBootstrap, TurnCommit, TurnId,
+    TurnOrigin, TurnTrigger, UpstreamCursor, WriteOp,
 };
 use proptest::prelude::*;
 
 mod board;
+mod jobs;
 mod lease;
 
 pub use board::{claim_and_keep, passes_on_offers};
+pub use jobs::{JobCall, does_jobs_like_memory, job_calls};
 pub use lease::keeps_a_lease;
 
 /// A store call in small numbers, so that random sequences often agree with the Plot's state.
@@ -43,8 +47,12 @@ pub enum Call {
     Claim,
     /// [`PlotStore::verify_generation`].
     Verify,
+    /// [`PlotStore::next_job`].
+    NextJob,
     /// [`PlotStore::open_turn`] for an event, or for a timer.
     Open(Option<(u8, u8)>),
+    /// [`PlotStore::open_turn`] for a job, whether or not one was left.
+    OpenJob(u8),
     /// [`PlotStore::save_session_bootstrap`] of an epoch and its first cursor.
     Session(u8, u8),
     /// [`PlotStore::receive`] of an event with a payload, or of one passed over.
@@ -85,7 +93,9 @@ pub fn calls() -> impl Strategy<Value = Call> {
     prop_oneof![
         1 => Just(Call::Claim),
         1 => Just(Call::Verify),
+        1 => Just(Call::NextJob),
         5 => origin.prop_map(Call::Open),
+        1 => small.clone().prop_map(Call::OpenJob),
         2 => (1..3_u8, Just(0_u8)).prop_map(|(e, c)| Call::Session(e, c)),
         4 => (1..3_u8, small.clone(), prop::option::weighted(0.8, any::<u8>()))
             .prop_map(|(e, c, p)| Call::Receive(e, c, p)),
@@ -113,13 +123,46 @@ fn effect(tag: u8) -> (EffectKey, EffectOccurrence) {
     (key, EffectOccurrence::new(tag.into()))
 }
 
+/// The event of a turn.
+#[derive(Debug, Clone, Copy)]
+enum Opened {
+    Timer,
+    Upstream((u8, u8)),
+    Job(u8),
+}
+
+impl Opened {
+    fn trigger(self) -> TurnTrigger {
+        match self {
+            Self::Timer => TurnTrigger::Internal(b"timer".to_vec()),
+            Self::Upstream(at) => TurnTrigger::Upstream(cursor(at)),
+            Self::Job(job) => TurnTrigger::Job(jobs::id(job)),
+        }
+    }
+
+    /// Calls `end` with the origin of a turn for this, which ends as `how` if it is a job.
+    fn ends<T>(self, how: &JobEnd, end: impl FnOnce(TurnOrigin<'_>) -> T) -> T {
+        match self {
+            Self::Timer => end(TurnOrigin::Internal),
+            Self::Upstream(at) => end(TurnOrigin::Upstream(&cursor(at))),
+            Self::Job(job) => end(TurnOrigin::Job(&jobs::id(job), how)),
+        }
+    }
+}
+
+impl From<Option<(u8, u8)>> for Opened {
+    fn from(event: Option<(u8, u8)>) -> Self {
+        event.map_or(Self::Timer, Self::Upstream)
+    }
+}
+
 /// Caller's view of the Plot, advanced by a [`MemoryPlot`]'s own answers.
 #[derive(Debug, Clone, Copy)]
 struct Caller {
     generation: Generation,
     pos: InputPos,
-    /// Event of the last [`Call::Open`], so that commits often match it.
-    opened: Option<(u8, u8)>,
+    /// Event of the last turn, so that commits often match it.
+    opened: Opened,
 }
 
 impl Caller {
@@ -142,11 +185,13 @@ impl Caller {
         match call {
             Call::Claim => format!("{:?}", plot.claim()),
             Call::Verify => format!("{:?}", plot.verify_generation(g)),
-            Call::Open(origin) => {
-                let trigger = origin.map_or_else(
-                    || TurnTrigger::Internal(b"timer".to_vec()),
-                    |at| TurnTrigger::Upstream(cursor(at)),
-                );
+            Call::NextJob => format!("{:?}", plot.next_job(g)),
+            Call::Open(event) => {
+                let trigger = Opened::from(*event).trigger();
+                format!("{:?}", plot.open_turn(g, self.pos, trigger))
+            }
+            Call::OpenJob(job) => {
+                let trigger = Opened::Job(*job).trigger();
                 format!("{:?}", plot.open_turn(g, self.pos, trigger))
             }
             Call::Session(epoch, at) => {
@@ -202,22 +247,17 @@ impl Caller {
                     }
                 }
                 let consumed = consumed.iter().copied().map(effect).collect();
-                let at = self.opened.map(cursor);
-                let origin = at
-                    .as_ref()
-                    .map_or(TurnOrigin::Internal, TurnOrigin::Upstream);
-                let commit = TurnCommit::new(g, self.turn(), self.step(), origin, &draft)
-                    .with_consumed(&consumed);
-                format!("{:?}", plot.commit_turn(&commit))
+                let reply = JobEnd::Reply(self.pos.get().to_be_bytes().to_vec());
+                self.opened.ends(&reply, |origin| {
+                    let commit = TurnCommit::new(g, self.turn(), self.step(), origin, &draft)
+                        .with_consumed(&consumed);
+                    format!("{:?}", plot.commit_turn(&commit))
+                })
             }
-            Call::Skip => {
-                let at = self.opened.map(cursor);
-                let origin = at
-                    .as_ref()
-                    .map_or(TurnOrigin::Internal, TurnOrigin::Upstream);
+            Call::Skip => self.opened.ends(&JobEnd::GivenUp, |origin| {
                 let skipped = plot.skip_poison_turn(g, self.turn(), self.step(), origin);
                 format!("{skipped:?}")
-            }
+            }),
             Call::Add(key, delta) => {
                 let key = vec![*key];
                 let add = FencedCommand::AddI64 { key, delta: *delta };
@@ -239,36 +279,72 @@ impl Caller {
     }
 }
 
+/// A store and a [`MemoryPlot`], which have to answer alike.
+#[derive(Debug)]
+struct Sides<'a, S> {
+    store: &'a mut S,
+    local: MemoryPlot,
+    caller: Caller,
+}
+
+impl<'a, S: PlotStore> Sides<'a, S> {
+    fn claim(store: &'a mut S) -> Self {
+        let mut local = MemoryPlot::new();
+        let first = local.claim();
+        assert_eq!(&store.claim(), &first, "same answer");
+        let caller = Caller {
+            generation: first.expect("claim").generation(),
+            pos: InputPos::ZERO,
+            opened: Opened::Timer,
+        };
+        Self {
+            store,
+            local,
+            caller,
+        }
+    }
+
+    fn make(&mut self, call: &Call) {
+        assert_eq!(
+            self.caller.make(self.store, call),
+            self.caller.make(&mut self.local, call),
+            "same answer"
+        );
+        self.caller = Caller {
+            generation: self.local.current_generation().expect("claimed"),
+            pos: self.local.committed_pos(),
+            opened: if let Call::Open(event) = call {
+                (*event).into()
+            } else if let Call::OpenJob(job) = call {
+                Opened::Job(*job)
+            } else {
+                self.caller.opened
+            },
+        };
+    }
+
+    fn ask<T: PartialEq + Debug>(
+        &mut self,
+        store: impl FnOnce(&mut S) -> T,
+        local: impl FnOnce(&mut MemoryPlot) -> T,
+    ) {
+        assert_eq!(store(self.store), local(&mut self.local), "same answer");
+    }
+
+    fn end(&mut self) {
+        assert_eq!(self.store.claim(), self.local.claim(), "same answer");
+    }
+}
+
 /// Makes `calls` on `store`, which nobody has claimed yet, and on a [`MemoryPlot`].
 ///
 /// # Panics
 ///
 /// Panics if the answers differ.
 pub fn answers_like_memory(store: &mut impl PlotStore, calls: &[Call]) {
-    let mut local = MemoryPlot::new();
-
-    let first = local.claim();
-    assert_eq!(&store.claim(), &first, "same answer");
-    let mut caller = Caller {
-        generation: first.expect("claim").generation(),
-        pos: InputPos::ZERO,
-        opened: None,
-    };
+    let mut sides = Sides::claim(store);
     for call in calls {
-        assert_eq!(
-            caller.make(store, call),
-            caller.make(&mut local, call),
-            "same answer"
-        );
-        caller = Caller {
-            generation: local.current_generation().expect("claimed"),
-            pos: local.committed_pos(),
-            opened: if let Call::Open(event) = call {
-                *event
-            } else {
-                caller.opened
-            },
-        };
+        sides.make(call);
     }
-    assert_eq!(store.claim(), local.claim(), "same answer");
+    sides.end();
 }

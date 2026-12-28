@@ -9,6 +9,7 @@ use crate::fence::{
     Generation, InputPos, ResumePoint, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor,
 };
 use crate::inbox::{Arrival, KnownEvent, ReceivedEvent, Reception};
+use crate::job::{Job, JobId};
 use crate::turn::{OpenTurn, OpenedTurn, TurnTrigger};
 
 /// Atomic Level-0 command executed on the Plot behind the [`Generation`] fence.
@@ -370,6 +371,13 @@ pub enum PlotError {
         /// Event whose turn is next.
         next: UpstreamCursor,
     },
+    /// The job was not offered by [`PlotStore::next_job`], or was withdrawn since. If the call was
+    /// to end its turn, the container did work that cannot be kept, so the caller MUST kill it and
+    /// claim again.
+    JobGone {
+        /// Job that does not wait.
+        id: JobId,
+    },
     /// Outcome was recorded for an [`EffectSlot`] that had no prior [`crate::EffectRecord::InFlight`] entry.
     MissingIntent {
         /// Effect slot missing its pre-send intent record.
@@ -444,6 +452,7 @@ impl fmt::Display for PlotError {
             Self::NotNextEvent { next } => {
                 write!(f, "another event is next: {next:?}")
             }
+            Self::JobGone { id } => write!(f, "the job {id} does not wait"),
             Self::MissingIntent { slot } => {
                 write!(
                     f,
@@ -490,6 +499,20 @@ pub trait PlotStore {
     /// Returns [`PlotError::StaleGeneration`] or [`PlotError::Backend`].
     fn verify_generation(&self, generation: Generation) -> Result<(), PlotError>;
 
+    /// Hands out the job whose turn is next, if any [waits](crate::Jobs).
+    ///
+    /// It is the one that an earlier container did not finish, and otherwise the oldest. If that
+    /// unfinished one was withdrawn, its turn is discarded with its journal, which frees the
+    /// position for any event. Until then, no event can open a turn.
+    ///
+    /// Whether a job or an upstream event comes first is the caller's choice. Call this between
+    /// turns only. A store that nobody can leave jobs with has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlotError::StaleGeneration`], [`PlotError::TurnStillOpen`], or [`PlotError::Backend`].
+    fn next_job(&mut self, generation: Generation) -> Result<Option<Job>, PlotError>;
+
     /// Durably opens the turn at `expected_pos + 1` for `trigger`, BEFORE its event is delivered.
     ///
     /// - Same trigger as the stored open turn: raises its attempt count and
@@ -506,7 +529,7 @@ pub trait PlotStore {
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::PositionMismatch`],
-    /// [`PlotError::SessionEpochViolation`], [`PlotError::NotNextEvent`],
+    /// [`PlotError::SessionEpochViolation`], [`PlotError::NotNextEvent`], [`PlotError::JobGone`],
     /// [`PlotError::TurnStillOpen`], [`PlotError::GenerationOverflow`], or [`PlotError::Backend`].
     fn open_turn(
         &mut self,
@@ -632,20 +655,22 @@ pub trait PlotStore {
     ) -> Result<(), PlotError>;
 
     /// Atomically commits `draft`, advances `input_pos` (and `upstream_cursor` per [`TurnOrigin`]),
-    /// closes the open turn, and prunes its effects.
+    /// closes the open turn, and prunes its effects. The end of a job's turn replaces the job.
     ///
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::PositionMismatch`], [`PlotError::TurnNotOpen`],
-    /// [`PlotError::SessionEpochViolation`], [`PlotError::UnconsumedEffect`], or [`PlotError::Backend`].
+    /// [`PlotError::SessionEpochViolation`], [`PlotError::UnconsumedEffect`], [`PlotError::JobGone`],
+    /// or [`PlotError::Backend`].
     fn commit_turn(&mut self, commit: &TurnCommit<'_>) -> Result<(), PlotError>;
 
-    /// Advances past an event that failed too often, closing its turn and pruning its journal.
+    /// Advances past an event that failed too often, closing its turn and pruning its journal. Whoever
+    /// left a job learns that it was given up.
     ///
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::PositionMismatch`], [`PlotError::TurnNotOpen`],
-    /// [`PlotError::SessionEpochViolation`], or [`PlotError::Backend`].
+    /// [`PlotError::SessionEpochViolation`], [`PlotError::JobGone`], or [`PlotError::Backend`].
     fn skip_poison_turn(
         &mut self,
         generation: Generation,

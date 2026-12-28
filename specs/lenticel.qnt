@@ -18,6 +18,9 @@
 ///   count belong to one event, not to a position. Another event may take the
 ///   position only when the turn holding it is abandoned (`isAbandoned`): its
 ///   container is gone and nothing will deliver its event again.
+/// - Jobs (`plot.jobs`, `leaveJob`, `withdrawJob`): another program leaves them with the Plot.
+///   A turn ends its job in the write that ends the turn, so whoever left it learns of one end,
+///   and a turn whose job was withdrawn never commits.
 /// - Parallel partial-crash hold & release (`parkUnknownRequest` /
 ///   `releaseParkedIntent` / `timeoutParkedDiverged`).
 module lenticel {
@@ -36,6 +39,7 @@ module lenticel {
   pure val Keys: Set[int] = Set(1, 2)
   pure val Outcomes: Set[int] = Set(200, 504)
   pure val SessionStarts: Set[int] = Set(100, 500)
+  pure val Jobs: Set[int] = Set(1, 2)
 
   // ------------------------------------------------------------------
   // Types
@@ -49,7 +53,7 @@ module lenticel {
 
   /// One event that can open a turn. Upstream events have `epoch >= 1` and the
   /// upstream `cursor` they carry; internal triggers have `epoch == 0` and a
-  /// `cursor` unique to that firing.
+  /// `cursor` unique to that firing; jobs have `epoch == -1` and their id.
   type Event = {
     epoch: int,
     cursor: int,
@@ -76,6 +80,12 @@ module lenticel {
     | Untouched
     | StagedPut(int)
     | StagedDelete
+
+  type JobEnd =
+    | NoEnd
+    | Replied
+    | GivenUp
+    | Withdrawn
 
   type ActiveContext = {
     turn: int,
@@ -122,6 +132,9 @@ module lenticel {
     upstreamCursorPos: int,
     // Events kept before their turns end, oldest first.
     inbox: List[Event],
+    // Jobs that were left and have not ended, oldest first.
+    jobs: List[int],
+    ended: int -> JobEnd,
     data: int -> int,
     effects: Slot -> JournalEntry,
     // Ghost: the event that wrote each journal entry (not stored by the code).
@@ -188,11 +201,31 @@ module lenticel {
   pure def isKept(p: PlotState, e: Event): bool =
     p.inbox.select(kept => kept == e).length() > 0
 
+  pure def jobEvent(job: int): Event = { epoch: -1, cursor: job }
+
+  pure def isJob(e: Event): bool = e.epoch < 0
+
+  pure def isWaiting(p: PlotState, job: int): bool =
+    p.jobs.select(left => left == job).length() > 0
+
+  /// Whether the event of `e`'s turn can still end: a withdrawn job cannot (`JobGone`).
+  pure def canEnd(p: PlotState, e: Event): bool = isJob(e) implies isWaiting(p, e.cursor)
+
+  /// The write that ends the turn of a job takes the job away and leaves its end.
+  pure def finishJob(p: PlotState, e: Event, end: JobEnd): PlotState =
+    if (isJob(e)) {
+      ...p,
+      jobs: p.jobs.select(left => left != e.cursor),
+      ended: p.ended.put(e.cursor, end),
+    } else p
+
   /// Mirrors `OpenTurn::is_abandoned`, and the inbox that `discard_abandoned` looks at first: the container that ran the turn is gone,
   /// and its event cannot be delivered again.
   pure def isAbandoned(p: PlotState, g: int): bool = and {
     p.open.openedBy < g,
     not(isKept(p, p.open.event)),
+    // `next_job` drops the turn of a withdrawn job.
+    isJob(p.open.event) implies not(isWaiting(p, p.open.event.cursor)),
     or {
       not(isUpstream(p.open.event)),
       p.open.event.epoch != p.sessionEpoch,
@@ -378,6 +411,8 @@ module lenticel {
       upstreamCursorEpoch: 0,
       upstreamCursorPos: 0,
       inbox: List(),
+      jobs: List(),
+      ended: Jobs.mapBy(_ => NoEnd),
       data: Keys.mapBy(_ => 0),
       effects: AllSlots.mapBy(_ => EmptySlot),
       writtenFor: AllSlots.mapBy(_ => NoEvent),
@@ -632,14 +667,56 @@ module lenticel {
   action openInternalTurn(g: int): bool =
     openTurn(g, { epoch: 0, cursor: g * 10 + plot.inputPos + 1 })
 
+  /// Another program leaves a job, whoever owns the Plot, and may do so again if the answer got
+  /// lost. One that is there or has ended is known.
+  action leaveJob(job: int): bool = all {
+    not(isWaiting(plot, job)),
+    plot.ended.get(job) == NoEnd,
+    changeJobs({ ...plot, jobs: plot.jobs.append(job) }),
+  }
+
+  /// Whoever left the job no longer waits for it, also while its turn runs.
+  action withdrawJob(job: int): bool = all {
+    isWaiting(plot, job),
+    changeJobs({
+      ...plot,
+      jobs: plot.jobs.select(left => left != job),
+      ended: plot.ended.put(job, Withdrawn),
+    }),
+  }
+
+  /// Nothing about jobs is fenced, and nothing else changes.
+  action changeJobs(changed: PlotState): bool = all {
+    plot' = changed,
+    workers' = workers,
+    epochEventsReceived' = epochEventsReceived,
+    forgottenCursor' = forgottenCursor,
+    keptLog' = keptLog,
+    worldSends' = worldSends,
+    commitLog' = commitLog,
+    mutationLog' = mutationLog,
+    explicitRetries' = explicitRetries,
+    openings' = openings,
+  }
+
+  /// `next_job`: the one whose turn is open, else the oldest. Which of a job and an event comes
+  /// first is the runner's choice.
+  action openJobTurn(g: int): bool = all {
+    plot.jobs.length() > 0,
+    openTurn(g, jobEvent(
+      if (isJob(plot.open.event) and isWaiting(plot, plot.open.event.cursor)) plot.open.event.cursor
+      else plot.jobs.head()
+    )),
+  }
+
   /// Operator skips a quarantined poison turn.
   action skipPoisonTurn(g: int): bool = {
     val w = workers.get(g)
     val a = quarantinedPayload(w.phase)
-    val advanced = advanceCursor(plot, a.event)
+    val advanced = finishJob(advanceCursor(plot, a.event), a.event, GivenUp)
     all {
       isQuarantinedPhase(w.phase),
-      if (holdsTurn(plot, g, a)) all {
+      if (holdsTurn(plot, g, a) and canEnd(plot, a.event)) all {
         plot' = {
           ...advanced,
           inputPos: a.turn,
@@ -953,11 +1030,11 @@ module lenticel {
   action commitTurn(g: int): bool = {
     val w = workers.get(g)
     val a = activePayload(w.phase)
-    val advanced = advanceCursor(plot, a.event)
+    val advanced = finishJob(advanceCursor(plot, a.event), a.event, Replied)
     val unconsumedInPlot = recordedSlotsForTurn(plot.effects, a.turn).exclude(a.consumed)
     all {
       isActivePhase(w.phase),
-      if (holdsTurn(plot, g, a) and a.parked.size() == 0 and unconsumedInPlot.size() == 0) all {
+      if (holdsTurn(plot, g, a) and canEnd(plot, a.event) and a.parked.size() == 0 and unconsumedInPlot.size() == 0) all {
         plot' = {
           ...advanced,
           inputPos: a.turn,
@@ -984,13 +1061,17 @@ module lenticel {
   }
 
   action step: bool = {
-    nondet g = Generations.oneOf()
+    nondet anyone = Generations.oneOf()
+    nondet dice = 1.to(5).oneOf()
+    // Mostly the owner acts, or few traces would come as far as the end of a turn.
+    val g = if (dice == 1 or plot.generation == 0) anyone else plot.generation
     nondet k = Keys.oneOf()
     nondet v = Set(100, 200).oneOf()
     nondet fp = Fingerprints.oneOf()
     nondet occ = Occs.oneOf()
     nondet outcome = Outcomes.oneOf()
     nondet startCur = SessionStarts.oneOf()
+    nondet job = Jobs.oneOf()
     any {
       receiveUpstreamEvent,
       keepUpstreamEvent(g),
@@ -1002,6 +1083,9 @@ module lenticel {
       openNewSession(g, startCur),
       openUpstreamTurn(g),
       openInternalTurn(g),
+      leaveJob(job),
+      withdrawJob(job),
+      openJobTurn(g),
       skipPoisonTurn(g),
       stageTurnOrBackgroundWrite(g, k, v),
       replayCompletedEffect(g, fp, occ),
@@ -1103,6 +1187,18 @@ module lenticel {
     keptLog.select(e => isKept(plot, e)) == plot.inbox,
   }
 
+  /// A job waits or has one end, never both. One that was withdrawn was not committed, and
+  /// any other end is that of one turn, whose number of attempts is over or whose reply it is.
+  // @invariant
+  val jobsEndOnce: bool = Jobs.forall(job => {
+    val ends = commitLog.select(c => c.event == jobEvent(job)).length()
+    match plot.ended.get(job) {
+      | NoEnd => ends == 0
+      | Withdrawn => ends == 0 and not(isWaiting(plot, job))
+      | _ => ends == 1 and not(isWaiting(plot, job))
+    }
+  })
+
   /// Committed turns leave no residual entries in `plot.effects`.
   // @invariant
   val cleanJournalAfterCommit: bool =
@@ -1132,6 +1228,7 @@ module lenticel {
     noSkippedUpstreamEvents,
     nothingForgottenIsNeeded,
     keptEventsAreHandled,
+    jobsEndOnce,
     cleanJournalAfterCommit,
     laterTurnsHaveGreaterNumbers,
   }

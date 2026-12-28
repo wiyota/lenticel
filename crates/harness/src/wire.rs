@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use lenticel_core::{
     Arrival, CursorAdvance, Draft, EffectKey, EffectOccurrence, EffectSlot, FencedCommand,
-    Generation, Holder, InputPos, Offer, PlotError, RecordedOutcome, SessionBootstrap, TurnId,
-    TurnOrigin, TurnTrigger, UpstreamCursor,
+    Generation, Holder, InputPos, Job, JobEnd, JobId, Offer, PlotError, RecordedOutcome,
+    SessionBootstrap, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ const MAX_BODY: u32 = 64 << 20;
 pub(crate) enum Request {
     Claim,
     VerifyGeneration(Generation),
+    NextJob(Generation),
     OpenTurn {
         generation: Generation,
         expected_pos: InputPos,
@@ -76,6 +77,8 @@ pub(crate) enum Request {
     },
     /// A call of [`lenticel_core::Board`] instead.
     Board(BoardRequest),
+    /// A call of [`lenticel_core::Jobs`] instead.
+    Jobs(JobRequest),
     /// A call of [`lenticel_core::Lease`] instead.
     Lease(LeaseRequest),
 }
@@ -96,6 +99,14 @@ pub(crate) enum BoardRequest {
     Remove([u8; 32]),
     Post(Vec<u8>),
     Notice,
+}
+
+/// One [`lenticel_core::Jobs`] call.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) enum JobRequest {
+    Leave(Job),
+    Find(JobId),
+    Forget(JobId),
 }
 
 /// Ends of a [`lenticel_core::CursorAdvance`], which the daemon validates again.
@@ -120,6 +131,7 @@ impl Advance {
 pub(crate) enum Origin {
     Upstream(UpstreamCursor),
     Internal,
+    Job(JobId, JobEnd),
 }
 
 impl Origin {
@@ -127,6 +139,7 @@ impl Origin {
         match self {
             Self::Upstream(cursor) => TurnOrigin::Upstream(cursor),
             Self::Internal => TurnOrigin::Internal,
+            Self::Job(id, end) => TurnOrigin::Job(id, end),
         }
     }
 }

@@ -9,13 +9,15 @@ use std::time::Duration;
 
 use lenticel_core::{
     Arrival, Board, BoardError, CursorAdvance, EffectSlot, FencedCommand, FencedReply, Generation,
-    Held, Holder, InputPos, IntentOutcome, Lease, LeaseError, Offer, OpenedTurn, PlotError,
-    PlotSnapshot, PlotStore, Reception, RecordedOutcome, SessionBootstrap, TurnCommit, TurnId,
-    TurnOrigin, TurnTrigger, UpstreamCursor,
+    Held, Holder, InputPos, IntentOutcome, Job, JobError, JobId, JobState, Jobs, Lease, LeaseError,
+    Offer, OpenedTurn, PlotError, PlotSnapshot, PlotStore, Reception, RecordedOutcome,
+    SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use serde::de::DeserializeOwned;
 
-use crate::wire::{Advance, BoardRequest, LeaseRequest, Origin, Request, receive, send};
+use crate::wire::{
+    Advance, BoardRequest, JobRequest, LeaseRequest, Origin, Request, receive, send,
+};
 
 /// Connection to the Plot held by `lenticel-plotd`.
 ///
@@ -59,6 +61,11 @@ impl RemotePlot {
         let answer = self.call(&Request::Board(request));
         answer.map_err(|error| BoardError::new(error.to_string()))
     }
+
+    fn ask_jobs<T: DeserializeOwned>(&self, request: JobRequest) -> Result<T, JobError> {
+        let answer = self.call(&Request::Jobs(request));
+        answer.map_err(|error| JobError::new(error.to_string()))
+    }
 }
 
 impl Board for RemotePlot {
@@ -87,6 +94,20 @@ impl Board for RemotePlot {
     }
 }
 
+impl Jobs for RemotePlot {
+    fn leave_job(&mut self, job: &Job) -> Result<JobState, JobError> {
+        self.ask_jobs(JobRequest::Leave(job.clone()))
+    }
+
+    fn job(&mut self, id: &JobId) -> Result<Option<JobState>, JobError> {
+        self.ask_jobs(JobRequest::Find(id.clone()))
+    }
+
+    fn forget_job(&mut self, id: &JobId) -> Result<Option<JobState>, JobError> {
+        self.ask_jobs(JobRequest::Forget(id.clone()))
+    }
+}
+
 impl Lease for RemotePlot {
     fn hold(&mut self, holder: Holder, term: Duration) -> Result<Held, LeaseError> {
         let answer = self.call(&Request::Lease(LeaseRequest::Hold(holder, term)));
@@ -112,6 +133,7 @@ impl TryFrom<TurnOrigin<'_>> for Origin {
         match origin {
             TurnOrigin::Upstream(cursor) => Ok(Self::Upstream(cursor.clone())),
             TurnOrigin::Internal => Ok(Self::Internal),
+            TurnOrigin::Job(id, end) => Ok(Self::Job(id.clone(), end.clone())),
             other => Err(PlotError::Backend(format!("no wire form for {other:?}"))),
         }
     }
@@ -124,6 +146,10 @@ impl PlotStore for RemotePlot {
 
     fn verify_generation(&self, generation: Generation) -> Result<(), PlotError> {
         self.call(&Request::VerifyGeneration(generation))
+    }
+
+    fn next_job(&mut self, generation: Generation) -> Result<Option<Job>, PlotError> {
+        self.call(&Request::NextJob(generation))
     }
 
     fn open_turn(

@@ -11,9 +11,9 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use lenticel_core::{
     AmbiguousPolicy, Arrival, CursorAdvance, EffectSlot, FencedCommand, FencedReply, Generation,
-    Held, Holder, InputPos, IntentOutcome, Lease, LeaseError, MemoryLease, MemoryPlot, OpenedTurn,
-    PlotError, PlotSnapshot, PlotStore, Reception, RecordedOutcome, SessionBootstrap, TurnCommit,
-    TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
+    Held, Holder, InputPos, IntentOutcome, Job, Lease, LeaseError, MemoryLease, MemoryPlot,
+    OpenedTurn, PlotError, PlotSnapshot, PlotStore, Reception, RecordedOutcome, SessionBootstrap,
+    TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
 };
 use lenticel_runner::{FailedEvent, Hooks, Program, Stopped, Worker, keep, run};
 use rustix::process::{Pid, test_kill_process};
@@ -405,6 +405,9 @@ impl PlotStore for Shared {
     }
     fn verify_generation(&self, generation: Generation) -> Result<(), PlotError> {
         self.plot().verify_generation(generation)
+    }
+    fn next_job(&mut self, generation: Generation) -> Result<Option<Job>, PlotError> {
+        self.plot().next_job(generation)
     }
     fn open_turn(
         &mut self,

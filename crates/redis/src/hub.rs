@@ -150,6 +150,10 @@ fn identity(trigger: &TurnTrigger) -> Digest {
             add(&mut hash, b"internal");
             add(&mut hash, id);
         }
+        TurnTrigger::Job(id) => {
+            add(&mut hash, b"job");
+            add(&mut hash, id.as_bytes());
+        }
         other => add(&mut hash, format!("{other:?}").as_bytes()),
     }
     hash.finalize().into()
