@@ -536,7 +536,7 @@ fn kept(outcome: RecordedOutcome) -> Result<RecordedResponse, RecordedOutcome> {
     })
 }
 
-fn forwarded(headers: &HeaderMap) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
+pub(crate) fn forwarded(headers: &HeaderMap) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
     headers
         .iter()
         .filter(|(name, _)| !NOT_FORWARDED.contains(name))

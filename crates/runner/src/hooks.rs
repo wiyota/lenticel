@@ -23,6 +23,7 @@ const FILES: &[(&str, &str)] = files![
     "node/polls.cjs",
     "node/preload.cjs",
     "node/redirect.cjs",
+    "node/serves.cjs",
     "node/turns.cjs",
     "python/lenticel_preload/__init__.py",
     "python/lenticel_preload/chance.py",

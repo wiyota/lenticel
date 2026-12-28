@@ -269,6 +269,102 @@ asyncio.run(main())
         self.assertEqual(self.program.wait(timeout=20), -9)
 
 
+class Served(unittest.TestCase):
+    """A program that takes jobs with a server of its own."""
+
+    def test_a_job_is_a_turn(self):
+        service, service_at = listen()
+        control, control_at = listen()
+        free, address = listen()
+        port = address.rpartition(":")[2]
+        free.close()
+        program = start(
+            r"""
+import asyncio, os, sys, uuid
+async def ask(path):
+    reader, writer = await asyncio.open_connection('api.example.com', 443, ssl=True)
+    writer.write(f'POST /{path} HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\n\r\n'.encode())
+    answer = await reader.readline()
+    writer.close()
+def directly(coro):
+    # As libraries do that support Python without `create_task(eager_start=True)`.
+    options = {'eager_start': True} if sys.version_info >= (3, 12) else {}
+    return asyncio.Task(coro, loop=asyncio.get_running_loop(), **options)
+async def late(job):
+    await asyncio.sleep(0.2)
+    await ask(f'late/{job}')
+async def handle(reader, writer):
+    job = (await reader.readline()).decode().strip()
+    await directly(ask(f'first/{job}'))
+    global keep
+    keep = asyncio.create_task(late(job))
+    writer.write(f'{job} {uuid.uuid4()}'.encode())
+    writer.close()
+async def serve(reader, writer):
+    await directly(handle(reader, writer))
+async def main():
+    await ask('start')
+    async with await asyncio.start_server(serve, '127.0.0.1', os.environ['PORT']) as server:
+        await server.serve_forever()
+asyncio.run(main())
+""",
+            LENTICEL_ROUTES=f"api.example.com={service_at}",
+            LENTICEL_CONTROL=control_at,
+            LENTICEL_SERVES=port,
+            PORT=port,
+        )
+        self.addCleanup(program.stdout.close)
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+        asked: "queue.Queue[tuple[str, str]]" = queue.Queue()
+
+        def accept():
+            while True:
+                try:
+                    connection = service.accept()[0]
+                except OSError:
+                    return
+                with connection, connection.makefile("rb") as lines:
+                    path = lines.readline().split()[1].decode()
+                    headers = b"".join(iter(lines.readline, b"\r\n"))
+                    asked.put((path, "none" if b"lenticel-turn: none" in headers else "turn"))
+                    connection.sendall(b"ok\r\n")
+
+        threading.Thread(target=accept, daemon=True).start()
+        runner = control.accept()[0]
+        runner.settimeout(20)
+        reports = runner.makefile("r")
+        for item in (service, control, runner, reports):
+            self.addCleanup(item.close)
+
+        def hand(job: str) -> str:
+            while True:
+                try:
+                    connection = socket.create_connection(("127.0.0.1", int(port)))
+                except ConnectionRefusedError:
+                    time.sleep(0.02)
+                    continue
+                with connection:
+                    connection.sendall(f"{job}\n".encode())
+                    return b"".join(iter(lambda: connection.recv(99), b"")).decode()
+
+        self.assertEqual(asked.get(timeout=20), ("/start", "none"))
+        replies = []
+        for turn, job in enumerate(("a", "a", "b")):
+            seed = {"a": "01", "b": "02"}[job] * 32
+            runner.sendall(f"begin {turn} {seed}\n".encode())
+            self.assertEqual(reports.readline(), f"begun {turn}\n")
+            replies.append(hand(job))
+            start_of_wait = time.monotonic()
+            runner.sendall(f"wait {turn}\n".encode())
+            self.assertEqual(reports.readline(), f"idle {turn}\n")
+            self.assertLess(time.monotonic() - start_of_wait, 0.9, "nothing is left to wait for")
+            self.assertEqual(asked.get_nowait(), (f"/first/{job}", "turn"))
+            self.assertEqual(asked.get_nowait(), (f"/late/{job}", "turn"))
+        self.assertEqual(replies[1], replies[0], "the same random values")
+        self.assertNotEqual(replies[2][1:], replies[0][1:])
+
+
 class Polled(unittest.TestCase):
     """A program that asks for its events again and again, on a connection that it keeps."""
 

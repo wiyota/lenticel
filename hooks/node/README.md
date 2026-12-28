@@ -24,13 +24,20 @@ A program that asks for its events again and again, as with Telegram's `getUpdat
 LENTICEL_POLLS="/getUpdates"
 ```
 
+A program that is also given jobs takes them with an HTTP server of its own. One more variable names
+the port, which is the program's `PORT` too. Nothing but the runner calls that server:
+
+```sh
+LENTICEL_SERVES="8080"
+```
+
 It does four things:
 
 - **Redirects connections.** Connections to the named hosts go to Lenticel, whatever library opens
   them. TLS ends there: the program believes it has a secure connection, and Lenticel opens the real
   one.
-- **Tells when a turn is over.** Work that starts from data on a `LENTICEL_EVENTS` connection
-  belongs to the open turn: promises, one-shot timers, file and DNS operations, requests on other
+- **Tells when a turn is over.** Work that starts from data on a `LENTICEL_EVENTS` connection, or on
+  one that the `LENTICEL_SERVES` server accepted, belongs to the open turn: promises, one-shot timers, file and DNS operations, requests on other
   connections, child processes. The turn is over when all of it has finished. Timers that repeat, are
   unref'd or take more than 5 seconds count as background work.
 - **Marks background requests.** A request on a `LENTICEL_ROUTES` connection that no event caused,
@@ -83,7 +90,8 @@ same each time the event is delivered. The preload draws the random values of th
 The runner sends the event between the two, and `wait` only once the program has received it. It
 knows that from a WebSocket ping sent right after the event: the client answers it after it has
 dispatched the event. With `LENTICEL_POLLS` it knows that from the second request for events after
-the one that the event answered.
+the one that the event answered. A job is a request to the `LENTICEL_SERVES` server, on a connection of
+its own, and the program has received it once its response is there.
 
 If the control connection closes, the program kills itself: the runner is gone, and another one takes
 over the work.
@@ -98,6 +106,7 @@ over the work.
 - Work that an earlier turn left waiting and that goes on for another reason than an event, such as
   a timer, still belongs to the turn that is open then.
 - Worker threads and child Node.js processes are not followed.
+- The `LENTICEL_SERVES` server has to speak HTTP/1.1 without TLS, in the main thread of the program.
 
 In Bun also:
 
