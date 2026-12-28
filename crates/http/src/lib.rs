@@ -11,6 +11,7 @@ mod effects;
 mod exchange;
 mod poll;
 mod port;
+mod service;
 
 pub use body::NonceField;
 pub use done::DoneBefore;
@@ -18,3 +19,4 @@ pub use effects::{EffectError, RequestId, Step, TurnEffects};
 pub use exchange::{Destination, DestinationError, Destinations};
 pub use poll::{Abandoned, Poll};
 pub use port::{EffectPort, PortEvent};
+pub use service::{RequestNumber, Service, Serving};

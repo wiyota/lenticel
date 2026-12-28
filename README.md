@@ -31,7 +31,7 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
   storage and wire contracts, falsification experiments, and implementation
   roadmap.
 - [`crates/core`](crates/core): Core domain model (`Generation`, `TurnId`,
-  `TurnTrigger`, `OpenTurn`, `InputPos`, `SessionBootstrap`, `UpstreamCursor`, `ResumePoint`, `TurnOrigin`,
+  `TurnTrigger`, `TurnNumber`, `OpenTurn`, `InputPos`, `SessionBootstrap`, `UpstreamCursor`, `ResumePoint`, `TurnOrigin`,
   `KeyExpiry`, `Draft`, `RecordedOutcome`, `EffectRecord`, `IntentOutcome`,
   `ReplayDecision`, `FencedCommand`, `TurnCommit`, `PlotStore`) and the
   reference in-memory `MemoryPlot`.

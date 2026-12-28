@@ -40,4 +40,4 @@ pub use plot::{
     CursorAdvance, FencedCommand, FencedReply, PlotError, PlotSnapshot, PlotStore, TurnCommit,
 };
 pub use state::PlotState;
-pub use turn::{OpenTurn, OpenedTurn, TurnTrigger};
+pub use turn::{OpenTurn, OpenedTurn, TurnNumber, TurnTrigger};

@@ -21,6 +21,7 @@ use tokio::time::timeout;
 use crate::body::{self, NonceField};
 use crate::done::DoneBefore;
 use crate::effects::Attempt;
+use crate::service::{RequestNumber, Service};
 
 /// Largest response kept in the journal.
 const LARGEST_RESPONSE: usize = 8 * 1024 * 1024;
@@ -111,10 +112,19 @@ impl Destinations {
 /// What a header is at the moment.
 type LiveValue = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// Where a service is.
+#[derive(Clone)]
+enum Place {
+    /// Behind this URL, which does not end with a slash.
+    Url(String),
+    /// In this process.
+    Here(Arc<dyn Service>),
+}
+
 /// One service.
 #[derive(Clone)]
 pub struct Destination {
-    base: String,
+    place: Place,
     headers: HeaderMap,
     segment: Option<Segment>,
     live_headers: Vec<(HeaderName, LiveValue)>,
@@ -137,8 +147,18 @@ impl Destination {
         if uri.scheme().is_none() || uri.authority().is_none() {
             return Err(unusable("the base URL has no host"));
         }
-        Ok(Self {
-            base: base.to_owned(),
+        Ok(Self::at(Place::Url(base.to_owned())))
+    }
+
+    /// `service`, in the process of the runner.
+    #[must_use]
+    pub fn here(service: Arc<dyn Service>) -> Self {
+        Self::at(Place::Here(service))
+    }
+
+    fn at(place: Place) -> Self {
+        Self {
+            place,
             headers: HeaderMap::new(),
             segment: None,
             live_headers: Vec::new(),
@@ -147,7 +167,7 @@ impl Destination {
             answers: Vec::new(),
             nonce: None,
             done_before: Vec::new(),
-        })
+        }
     }
 
     /// Sets `name` to `value` on every request, over what the container sent.
@@ -301,16 +321,19 @@ impl Destination {
         ends_left.any(|end| ends(outbound.path(), end))
     }
 
-    fn request(&self, outbound: Outbound) -> Result<Request<Full<Bytes>>, hyper::http::Error> {
+    fn request(&self, outbound: Outbound) -> Result<Request<Bytes>, hyper::http::Error> {
         let path_and_query = match &self.segment {
             Some(segment) => segment.put_into(&outbound.path_and_query),
             None => outbound.path_and_query,
         };
-        let uri = format!("{}{path_and_query}", self.base);
+        let uri = match &self.place {
+            Place::Url(base) => format!("{base}{path_and_query}"),
+            Place::Here(_) => format!("http://{}{path_and_query}", outbound.host),
+        };
         let mut request = Request::builder()
             .method(outbound.method)
             .uri(uri)
-            .body(Full::new(outbound.body))?;
+            .body(outbound.body)?;
         let headers = request.headers_mut();
         for (name, value) in forwarded(&outbound.headers) {
             let _new = headers.append(name, value.clone());
@@ -356,8 +379,12 @@ impl Segment {
 
 impl fmt::Debug for Destination {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let place = match &self.place {
+            Place::Url(base) => base,
+            Place::Here(_) => "this process",
+        };
         f.debug_struct("Destination")
-            .field("base", &self.base)
+            .field("place", &place)
             .field("headers", &self.headers)
             .finish_non_exhaustive()
     }
@@ -447,10 +474,11 @@ impl Sender {
         &self,
         destination: &Destination,
         outbound: Outbound,
+        number: Option<RequestNumber>,
         attempt: Attempt,
     ) -> RecordedOutcome {
         let path = outbound.path().to_owned();
-        let outcome = match timeout(PATIENCE, self.exchange(destination, outbound)).await {
+        let outcome = match timeout(PATIENCE, self.exchange(destination, outbound, number)).await {
             Ok(Ok(response)) => RecordedOutcome::Response(response),
             Ok(Err(failure)) => failure,
             Err(elapsed) => failed(FailureKind::TimedOut, &elapsed),
@@ -465,13 +493,17 @@ impl Sender {
         &self,
         destination: &Destination,
         outbound: Outbound,
+        number: Option<RequestNumber>,
     ) -> Result<RecordedResponse, RecordedOutcome> {
         let request = destination
             .request(outbound)
             .map_err(|error| failed(FailureKind::Refused, &error))?;
+        if let Place::Here(service) = &destination.place {
+            return kept(service.serve(request, number).await);
+        }
         let response = self
             .client
-            .request(request)
+            .request(request.map(Full::new))
             .await
             .map_err(|error| failed(FailureKind::Refused, &error))?;
         let (parts, body) = response.into_parts();
@@ -488,6 +520,20 @@ impl Sender {
             body.to_bytes().to_vec(),
         ))
     }
+}
+
+/// `outcome` of a service in this process, unless it is too large for the journal.
+fn kept(outcome: RecordedOutcome) -> Result<RecordedResponse, RecordedOutcome> {
+    let RecordedOutcome::Response(response) = outcome else {
+        return Err(outcome);
+    };
+    if response.body().len() <= LARGEST_RESPONSE {
+        return Ok(response);
+    }
+    Err(RecordedOutcome::TransportFailure {
+        kind: FailureKind::ResponseTooLarge,
+        detail: format!("more than {LARGEST_RESPONSE} bytes"),
+    })
 }
 
 fn forwarded(headers: &HeaderMap) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {

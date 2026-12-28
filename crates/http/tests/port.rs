@@ -5,11 +5,16 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hyper::Request;
+use hyper::body::Bytes;
 use lenticel_core::{
-    AmbiguousPolicy, InputPos, MemoryPlot, OpenedTurn, PlotStore as _, RecordedResponse,
-    TurnTrigger,
+    AmbiguousPolicy, InputPos, MemoryPlot, OpenedTurn, PlotStore as _, RecordedOutcome,
+    RecordedResponse, TurnTrigger,
 };
-use lenticel_http::{Destination, Destinations, DoneBefore, EffectPort, NonceField, TurnEffects};
+use lenticel_http::{
+    Destination, Destinations, DoneBefore, EffectPort, NonceField, RequestNumber, Serving,
+    TurnEffects,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -83,9 +88,41 @@ async fn read_message(stream: &mut TcpStream) -> String {
     }
 }
 
+/// A service in the runner's process. It keeps the requests it got with their numbers.
+#[derive(Default)]
+struct Here {
+    served: Mutex<Vec<(String, Option<RequestNumber>)>>,
+}
+
+impl Here {
+    fn served(&self) -> Vec<(String, Option<RequestNumber>)> {
+        self.served.lock().expect("lock").clone()
+    }
+}
+
+impl lenticel_http::Service for Here {
+    fn serve(&self, request: Request<Bytes>, number: Option<RequestNumber>) -> Serving {
+        let text = format!(
+            "{} {} {}",
+            request.method(),
+            request.uri(),
+            String::from_utf8_lossy(request.body())
+        );
+        self.served.lock().expect("lock").push((text, number));
+        let body = match request.uri().path() {
+            "/never" => return Box::pin(std::future::pending()),
+            "/large" => vec![b'a'; 8 * 1024 * 1024 + 1],
+            _ => b"from here".to_vec(),
+        };
+        let response = RecordedResponse::new(200, Vec::new(), body);
+        Box::pin(std::future::ready(RecordedOutcome::Response(response)))
+    }
+}
+
 /// The port under test and the Plot it writes to.
 struct Bench {
     plot: MemoryPlot,
+    here: Arc<Here>,
     port: EffectPort,
     address: String,
     opened: OpenedTurn,
@@ -115,11 +152,15 @@ impl Bench {
             .with_secret_in_path("bot", "1:real")
             .expect("token")
             .with_polls("/getEvents");
+        let here = Arc::new(Here::default());
+        let service: Arc<dyn lenticel_http::Service> = Arc::<Here>::clone(&here);
         let destinations = Destinations::new()
+            .with("shop.internal", Destination::here(service))
             .with("discord", destination)
             .with("telegram", with_token);
         Self {
             plot,
+            here,
             port: EffectPort::new(generation, listener, destinations).expect("port"),
             address,
             opened: opened.expect("open"),
@@ -231,6 +272,54 @@ async fn a_host_without_a_destination_is_refused() {
     assert!(answer.ends_with("answer 1"), "{answer}");
     assert_eq!(service.received().len(), 1, "only the known host");
     assert_eq!(bench.port.end().expect("complete").len(), 1, "one effect");
+}
+
+#[tokio::test]
+async fn a_service_in_this_process_knows_a_request_that_is_sent_again() {
+    let nowhere = "http://127.0.0.1:1";
+    let mut first = Bench::start(MemoryPlot::new(), nowhere).await;
+    first.begin();
+    for _ in 0..2 {
+        let answer = first.request_to("shop.internal", "POST", "/add?n=1").await;
+        assert!(answer.ends_with("from here"), "{answer}");
+    }
+    let cut_off = first.request_to("shop.internal", "POST", "/never");
+    let waited = timeout(Duration::from_millis(200), cut_off).await;
+    assert!(waited.is_err(), "the runner dies before the reply");
+    let served = first.here.served();
+    let [(add, one), (_, two), (_, never)] = served.as_slice() else {
+        panic!("three requests: {served:?}");
+    };
+    assert_eq!(add, "POST http://shop.internal/add?n=1 ", "as it was sent");
+    let turns = served
+        .iter()
+        .map(|(_, number)| number.map(RequestNumber::turn));
+    assert!(turns.eq([Some(first.opened.number()); 3]), "{served:?}");
+    assert!(one != two && two != never && one != never, "{served:?}");
+
+    let never = *never;
+    let mut second = Bench::start(first.plot, nowhere).await;
+    second.begin_with(AmbiguousPolicy::RetrySend);
+    for _ in 0..2 {
+        let _journaled = second.request_to("shop.internal", "POST", "/add?n=1").await;
+    }
+    let again = second.request_to("shop.internal", "POST", "/never");
+    let unanswered = timeout(Duration::from_millis(200), again).await;
+    assert!(unanswered.is_err(), "still no reply");
+    let resent = second.here.served();
+    let numbers = resent.iter().map(|(_, number)| *number);
+    assert!(numbers.eq([never]), "only that one, as before: {resent:?}");
+}
+
+#[tokio::test]
+async fn a_service_in_this_process_gets_no_number_outside_of_turns() {
+    let mut bench = Bench::start(MemoryPlot::new(), "http://127.0.0.1:1").await;
+    let answer = bench.request_to("shop.internal", "GET", "/list").await;
+    assert!(answer.ends_with("from here"), "{answer}");
+    let served = bench.here.served();
+    assert!(matches!(served.as_slice(), [(_, None)]), "{served:?}");
+    let large = bench.request_to("shop.internal", "GET", "/large").await;
+    assert!(large.starts_with("HTTP/1.1 502 "), "over the limit");
 }
 
 #[tokio::test]

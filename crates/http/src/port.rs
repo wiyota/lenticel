@@ -205,7 +205,8 @@ impl EffectPort {
             let (sender, destination) = (self.sender.clone(), destination.clone());
             let _exchange = self.exchanges.spawn(async move {
                 let attempt = Attempt::First;
-                respond(reply, sender.send(&destination, outbound, attempt).await);
+                let outcome = sender.send(&destination, outbound, None, attempt).await;
+                respond(reply, outcome);
                 Event::Untracked
             });
             return Ok(());
@@ -240,9 +241,10 @@ impl EffectPort {
         }
         let turn = self.turn.as_ref();
         let attempt = turn.map_or(Attempt::First, |turn| turn.attempt(request));
+        let number = turn.and_then(|turn| turn.number(request));
         let sender = self.sender.clone();
         let _exchange = self.exchanges.spawn(async move {
-            let outcome = sender.send(&destination, outbound, attempt).await;
+            let outcome = sender.send(&destination, outbound, number, attempt).await;
             Event::Finished(request, outcome)
         });
     }
