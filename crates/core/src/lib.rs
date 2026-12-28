@@ -14,6 +14,7 @@ mod draft;
 mod effect;
 mod fence;
 mod inbox;
+mod job;
 mod lease;
 mod memory;
 mod moment;
@@ -33,6 +34,7 @@ pub use fence::{
     TurnOverflow, UpstreamCursor,
 };
 pub use inbox::{Arrival, Identity, KnownEvent, Receipt, ReceivedEvent, Reception};
+pub use job::{Job, JobEnd, JobError, JobId, JobState, Jobs};
 pub use lease::{Held, Holder, Lease, LeaseError, MemoryLease};
 pub use memory::MemoryPlot;
 pub use moment::without_now;

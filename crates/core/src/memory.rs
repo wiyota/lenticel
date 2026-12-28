@@ -7,6 +7,7 @@ use crate::draft::{DraftArithError, KeyExpiry, WriteOp, WriteOpRef, parse_decima
 use crate::effect::{EffectSlot, IntentOutcome, RecordedOutcome};
 use crate::fence::{Generation, InputPos, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
 use crate::inbox::{Arrival, Reception};
+use crate::job::{Desk, Job, JobError, JobId, JobState, Jobs};
 use crate::plot::{
     CursorAdvance, FencedCommand, FencedReply, PlotError, PlotSnapshot, PlotStore, TurnCommit,
 };
@@ -29,6 +30,7 @@ pub struct MemoryPlot {
     state: PlotState,
     data: BTreeMap<Vec<u8>, StoredValue>,
     offers: Offers,
+    desk: Desk,
 }
 
 impl MemoryPlot {
@@ -63,6 +65,27 @@ impl MemoryPlot {
                 .get(key)
                 .map_or(KeyExpiry::Persistent, |entry| entry.expiry),
             KeyExpiry::Persistent | KeyExpiry::AfterMs(_) | KeyExpiry::AtUnixMs(_) => requested,
+        }
+    }
+
+    /// Changes the state for `job`, unless it does not wait.
+    fn change_for<T>(
+        &mut self,
+        job: Option<&JobId>,
+        change: impl FnOnce(&mut PlotState) -> Result<T, PlotError>,
+    ) -> Result<T, PlotError> {
+        let mut state = self.state.clone();
+        let answer = change(&mut state)?;
+        if let Some(id) = job.filter(|id| self.desk.waiting(id).is_none()) {
+            return Err(PlotError::JobGone { id: id.clone() });
+        }
+        self.state = state;
+        Ok(answer)
+    }
+
+    fn finish_job(&mut self, origin: TurnOrigin<'_>) {
+        if let TurnOrigin::Job(id, end) = origin {
+            self.desk.end(id, end);
         }
     }
 
@@ -108,6 +131,20 @@ impl Board for MemoryPlot {
     }
 }
 
+impl Jobs for MemoryPlot {
+    fn leave_job(&mut self, job: &Job) -> Result<JobState, JobError> {
+        Ok(self.desk.leave(job))
+    }
+
+    fn job(&mut self, id: &JobId) -> Result<Option<JobState>, JobError> {
+        Ok(self.desk.state(id))
+    }
+
+    fn forget_job(&mut self, id: &JobId) -> Result<Option<JobState>, JobError> {
+        Ok(self.desk.forget(id))
+    }
+}
+
 impl PlotStore for MemoryPlot {
     fn claim(&mut self) -> Result<PlotSnapshot, PlotError> {
         self.state.claim()
@@ -117,13 +154,27 @@ impl PlotStore for MemoryPlot {
         self.state.verify_owner(generation)
     }
 
+    fn next_job(&mut self, generation: Generation) -> Result<Option<Job>, PlotError> {
+        let job = self.desk.next(self.state.unfinished_job()).cloned();
+        let _discarded = self
+            .state
+            .offer_job(generation, job.as_ref().map(Job::id))?;
+        Ok(job)
+    }
+
     fn open_turn(
         &mut self,
         generation: Generation,
         expected_pos: InputPos,
         trigger: TurnTrigger,
     ) -> Result<OpenedTurn, PlotError> {
-        self.state.open_turn(generation, expected_pos, trigger)
+        let job = match &trigger {
+            TurnTrigger::Job(id) => Some(id.clone()),
+            TurnTrigger::Upstream(_) | TurnTrigger::Internal(_) => None,
+        };
+        self.change_for(job.as_ref(), |state| {
+            state.open_turn(generation, expected_pos, trigger)
+        })
     }
 
     fn save_session_bootstrap(
@@ -184,7 +235,8 @@ impl PlotStore for MemoryPlot {
     }
 
     fn commit_turn(&mut self, commit: &TurnCommit<'_>) -> Result<(), PlotError> {
-        self.state.commit_turn(commit)?;
+        self.change_for(commit.origin().job(), |state| state.commit_turn(commit))?;
+        self.finish_job(commit.origin());
         for op in commit.draft().ops() {
             match op {
                 WriteOpRef::Put { key, value, expiry } => {
@@ -205,8 +257,11 @@ impl PlotStore for MemoryPlot {
         advance: CursorAdvance,
         origin: TurnOrigin<'_>,
     ) -> Result<(), PlotError> {
-        self.state
-            .skip_poison_turn(generation, turn, advance, origin)
+        self.change_for(origin.job(), |state| {
+            state.skip_poison_turn(generation, turn, advance, origin)
+        })?;
+        self.finish_job(origin);
+        Ok(())
     }
 
     fn execute_fenced(
@@ -259,6 +314,7 @@ mod tests {
         decide_turn_replay,
     };
     use crate::inbox::ReceivedEvent;
+    use crate::job::JobEnd;
     use crate::turn::OpenTurn;
 
     fn sample_key(path: &str, tag: u8) -> EffectKey {
@@ -718,5 +774,120 @@ mod tests {
             .with_consumed(&consumed);
         plot.commit_turn(&commit)
             .expect("turn commits once both consumed");
+    }
+
+    fn leave(plot: &mut MemoryPlot, name: u8) -> JobId {
+        let job = Job::new(JobId::new(vec![name]), vec![name]);
+        assert_eq!(plot.leave_job(&job), Ok(JobState::Waiting), "left");
+        job.id().clone()
+    }
+
+    /// The job that `plot` hands out next.
+    fn next(plot: &mut MemoryPlot, g: Generation) -> Option<JobId> {
+        plot.next_job(g).expect("owner").map(|job| job.id().clone())
+    }
+
+    fn reply() -> JobEnd {
+        JobEnd::Reply(b"done".to_vec())
+    }
+
+    #[test]
+    fn an_unfinished_job_comes_first_and_keeps_its_journal() {
+        let mut plot = MemoryPlot::new();
+        let first = leave(&mut plot, 9);
+        let g1 = plot.claim().expect("claim").generation();
+        assert_eq!(next(&mut plot, g1), Some(first.clone()), "offered");
+        // It dies after a request, and the next one is there before another job comes.
+        let g = die_after_one_request(&mut plot, TurnTrigger::Job(first.clone()));
+        let _later = leave(&mut plot, 1);
+
+        let refused = plot.open_turn(g, InputPos::ZERO, timer(1));
+        let still = PlotError::TurnStillOpen {
+            turn: TurnId::FIRST,
+        };
+        assert_eq!(refused, Err(still), "a timer waits for the job");
+        assert_eq!(next(&mut plot, g), Some(first.clone()), "the same again");
+        let opened = plot
+            .open_turn(g, InputPos::ZERO, TurnTrigger::Job(first))
+            .expect("open");
+        assert_eq!(opened.attempts(), 2, "the second try");
+        assert_eq!(opened.prior_effects().len(), 1, "knows its request");
+    }
+
+    #[test]
+    fn a_job_ends_once_with_the_turn_that_did_it() {
+        let mut plot = MemoryPlot::new();
+        let (first, second) = (leave(&mut plot, 1), leave(&mut plot, 2));
+        let g = plot.claim().expect("claim").generation();
+        let unoffered = plot.open_turn(g, InputPos::ZERO, TurnTrigger::Job(first.clone()));
+        let gone = PlotError::JobGone { id: first.clone() };
+        assert_eq!(unoffered, Err(gone), "nobody asked for it");
+
+        assert_eq!(next(&mut plot, g), Some(first.clone()), "the oldest");
+        let _opened = plot
+            .open_turn(g, InputPos::ZERO, TurnTrigger::Job(first.clone()))
+            .expect("open");
+        let (draft, end) = (Draft::new(), reply());
+        let commit = |id| {
+            let origin = TurnOrigin::Job(id, &end);
+            TurnCommit::new(g, TurnId::FIRST, advance(0, 1), origin, &draft)
+        };
+        let not_open = PlotError::TurnNotOpen {
+            turn: TurnId::FIRST,
+        };
+        assert_eq!(plot.commit_turn(&commit(&second)), Err(not_open), "not its");
+        plot.commit_turn(&commit(&first)).expect("commit");
+
+        let ended = Ok(Some(JobState::Ended(reply())));
+        assert_eq!(plot.job(&first), ended, "whoever left it learns so");
+        let again = plot.leave_job(&Job::new(first.clone(), Vec::new()));
+        assert_eq!(again, Ok(JobState::Ended(reply())), "it is not done again");
+        assert_eq!(next(&mut plot, g), Some(second), "then the other");
+        assert_eq!(plot.forget_job(&first), ended, "taken");
+        assert_eq!(plot.job(&first), Ok(None), "gone");
+    }
+
+    #[test]
+    fn the_turn_of_a_withdrawn_job_cannot_end_and_makes_room() {
+        let mut plot = MemoryPlot::new();
+        let job = leave(&mut plot, 1);
+        let g1 = plot.claim().expect("claim").generation();
+        assert!(next(&mut plot, g1).is_some(), "offered");
+        let g2 = die_after_one_request(&mut plot, TurnTrigger::Job(job.clone()));
+        assert!(next(&mut plot, g2).is_some(), "offered again");
+        let _opened = plot
+            .open_turn(g2, InputPos::ZERO, TurnTrigger::Job(job.clone()))
+            .expect("open");
+        assert_eq!(
+            plot.forget_job(&job),
+            Ok(Some(JobState::Waiting)),
+            "withdrawn"
+        );
+
+        let gone = Err(PlotError::JobGone { id: job.clone() });
+        let (draft, end) = (Draft::new(), reply());
+        let origin = TurnOrigin::Job(&job, &end);
+        let commit = TurnCommit::new(g2, TurnId::FIRST, advance(0, 1), origin, &draft);
+        let slot = (sample_key("/send", 7), EffectOccurrence::FIRST);
+        let consumed = BTreeSet::from([slot]);
+        assert_eq!(
+            plot.commit_turn(&commit.with_consumed(&consumed)),
+            gone,
+            "commit"
+        );
+        let skip = plot.skip_poison_turn(g2, TurnId::FIRST, advance(0, 1), origin);
+        assert_eq!(skip, gone, "skip");
+        assert_eq!(plot.committed_pos(), InputPos::ZERO, "nothing changed");
+        let still = PlotError::TurnStillOpen {
+            turn: TurnId::FIRST,
+        };
+        assert_eq!(plot.next_job(g2), Err(still), "its program still runs");
+
+        let g3 = plot.claim().expect("claim").generation();
+        assert_eq!(next(&mut plot, g3), None, "no other job");
+        let opened = plot
+            .open_turn(g3, InputPos::ZERO, timer(1))
+            .expect("room for a timer");
+        assert_eq!((opened.attempts(), opened.prior_effects().len()), (1, 0));
     }
 }

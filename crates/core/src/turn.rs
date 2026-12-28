@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::effect::{EffectKey, EffectOccurrence, EffectRecord};
 use crate::fence::{Generation, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
+use crate::job::JobId;
 
 /// Identity of the event that opens a turn.
 ///
@@ -21,18 +22,20 @@ pub enum TurnTrigger {
     /// The id MUST NOT repeat across firings: a timer uses its schedule time or
     /// a fresh random id, a webhook its delivery id.
     Internal(Vec<u8>),
+    /// Job that another program left, which waits until a turn for it ends.
+    Job(JobId),
 }
 
 impl TurnTrigger {
     /// Whether a commit or skip declaring `origin` can end a turn opened by this trigger.
-    pub(crate) const fn matches_origin(&self, origin: TurnOrigin<'_>) -> bool {
+    pub(crate) fn matches_origin(&self, origin: TurnOrigin<'_>) -> bool {
         match (self, origin) {
             (Self::Upstream(event), TurnOrigin::Upstream(cursor)) => {
                 event.session_epoch() == cursor.session_epoch()
             }
             (Self::Internal(_), TurnOrigin::Internal) => true,
-            (Self::Upstream(_), TurnOrigin::Internal)
-            | (Self::Internal(_), TurnOrigin::Upstream(_)) => false,
+            (Self::Job(id), TurnOrigin::Job(ended, _)) => id == ended,
+            (Self::Upstream(_) | Self::Internal(_) | Self::Job(_), _) => false,
         }
     }
 }
@@ -139,12 +142,14 @@ impl OpenTurn {
     ///
     /// The container that ran the turn must be gone (`generation` is newer), and
     /// nothing may redeliver the event: an internal trigger is never redelivered,
-    /// an upstream event only within its own `session_epoch`.
+    /// an upstream event only within its own `session_epoch`. A job waits until its turn
+    /// ends; [`crate::PlotStore::next_job`] discards the turn of one that was withdrawn.
     #[must_use]
     pub fn is_abandoned(&self, generation: Generation, session: Option<&SessionBootstrap>) -> bool {
         self.opened_by < generation
             && match &self.trigger {
                 TurnTrigger::Internal(_) => true,
+                TurnTrigger::Job(_) => false,
                 TurnTrigger::Upstream(event) => {
                     session.is_some_and(|active| active.session_epoch() != event.session_epoch())
                 }

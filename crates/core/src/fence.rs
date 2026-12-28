@@ -3,6 +3,8 @@
 use std::fmt;
 use std::num::NonZeroU64;
 
+use crate::job::{JobEnd, JobId};
+
 /// Error returned when a [`Generation`] reaches `u64::MAX` and cannot advance.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +279,19 @@ pub enum TurnOrigin<'a> {
     Upstream(&'a UpstreamCursor),
     /// Turn came from an internal trigger (such as a local timer or HTTP webhook) with no upstream session cursor.
     Internal,
+    /// Turn did a job that another program left; the write that ends the turn leaves this end of it.
+    Job(&'a JobId, &'a JobEnd),
+}
+
+impl<'a> TurnOrigin<'a> {
+    /// The job that the turn did, if it did one.
+    #[must_use]
+    pub const fn job(self) -> Option<&'a JobId> {
+        match self {
+            Self::Job(id, _) => Some(id),
+            Self::Upstream(_) | Self::Internal => None,
+        }
+    }
 }
 
 /// Resolved upstream session resume coordinates computed from [`crate::PlotSnapshot`].

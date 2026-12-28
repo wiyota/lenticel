@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use crate::effect::{EffectRecord, EffectSlot, IntentOutcome, RecordedOutcome};
 use crate::fence::{Generation, InputPos, SessionBootstrap, TurnId, TurnOrigin, UpstreamCursor};
 use crate::inbox::{Arrival, Inbox, Known, Receipt, ReceivedEvent, Reception};
+use crate::job::JobId;
 use crate::plot::{CursorAdvance, PlotError, PlotSnapshot, TurnCommit};
 use crate::turn::{OpenTurn, OpenedTurn, TurnTrigger};
 
@@ -23,6 +24,8 @@ pub struct PlotState {
     upstream_cursor: Option<UpstreamCursor>,
     inbox: Inbox,
     known: Known,
+    /// Job that waited when [`PlotState::offer_job`] was last told so.
+    offered: Option<JobId>,
     /// Journal of `open_turn`; empty when no turn is open.
     effects: BTreeMap<EffectSlot, EffectRecord>,
 }
@@ -47,6 +50,7 @@ impl PlotState {
             upstream_cursor,
             inbox: inbox.into(),
             known,
+            offered: None,
             effects,
         }
     }
@@ -152,7 +156,7 @@ impl PlotState {
     fn holds_event_of(&self, open: &OpenTurn) -> bool {
         match open.trigger() {
             TurnTrigger::Upstream(event) => self.inbox.contains(event),
-            TurnTrigger::Internal(_) => false,
+            TurnTrigger::Internal(_) | TurnTrigger::Job(_) => false,
         }
     }
 
@@ -171,7 +175,7 @@ impl PlotState {
             TurnOrigin::Upstream(cursor) if self.holds_event_of(open) => {
                 self.inbox.contains(cursor)
             }
-            TurnOrigin::Upstream(_) | TurnOrigin::Internal => true,
+            TurnOrigin::Upstream(_) | TurnOrigin::Internal | TurnOrigin::Job(..) => true,
         };
         if !ends_here || !open.trigger().matches_origin(origin) {
             return Err(PlotError::TurnNotOpen { turn: open.turn() });
@@ -180,7 +184,7 @@ impl PlotState {
             TurnOrigin::Upstream(cursor) if !self.holds_event_of(open) => {
                 self.validate_cursor_epoch(cursor)
             }
-            TurnOrigin::Upstream(_) | TurnOrigin::Internal => Ok(()),
+            TurnOrigin::Upstream(_) | TurnOrigin::Internal | TurnOrigin::Job(..) => Ok(()),
         }
     }
 
@@ -197,7 +201,47 @@ impl PlotState {
 
     fn close_turn(&mut self) -> Option<OpenTurn> {
         self.effects.clear();
+        self.offered = None;
         self.open_turn.take()
+    }
+
+    /// The job that an earlier container did not finish. It comes before all others if it still
+    /// waits.
+    #[must_use]
+    pub fn unfinished_job(&self) -> Option<&JobId> {
+        match self.open_turn.as_ref()?.trigger() {
+            TurnTrigger::Job(id) => Some(id),
+            TurnTrigger::Upstream(_) | TurnTrigger::Internal(_) => None,
+        }
+    }
+
+    /// Notes the job that a store hands out: the [unfinished](Self::unfinished_job) one if it
+    /// waits, else the oldest one, if any. Only a job that was offered can open a turn.
+    ///
+    /// If the unfinished job no longer waits, it was withdrawn. Then its turn is discarded, with
+    /// its journal, and returned, for the store to write that.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlotError::StaleGeneration`], or [`PlotError::TurnStillOpen`] if the turn of a job
+    /// is one of `generation` itself.
+    pub fn offer_job(
+        &mut self,
+        generation: Generation,
+        job: Option<&JobId>,
+    ) -> Result<Option<OpenTurn>, PlotError> {
+        self.verify_owner(generation)?;
+        let discarded = match (&self.open_turn, self.unfinished_job()) {
+            (Some(open), Some(unfinished)) if job != Some(unfinished) => {
+                if open.opened_by() == generation {
+                    return Err(PlotError::TurnStillOpen { turn: open.turn() });
+                }
+                self.close_turn()
+            }
+            _ => None,
+        };
+        self.offered = job.cloned();
+        Ok(discarded)
     }
 
     const fn validate_cursor_epoch(&self, cursor: &UpstreamCursor) -> Result<(), PlotError> {
@@ -217,7 +261,7 @@ impl PlotState {
     /// # Errors
     ///
     /// Returns [`PlotError::StaleGeneration`], [`PlotError::PositionMismatch`],
-    /// [`PlotError::SessionEpochViolation`], [`PlotError::NotNextEvent`],
+    /// [`PlotError::SessionEpochViolation`], [`PlotError::NotNextEvent`], [`PlotError::JobGone`],
     /// [`PlotError::TurnStillOpen`] or [`PlotError::GenerationOverflow`].
     pub fn open_turn(
         &mut self,
@@ -228,6 +272,11 @@ impl PlotState {
         self.verify_position(generation, expected_pos)?;
         if let TurnTrigger::Upstream(event) = &trigger {
             self.verify_next_event(event)?;
+        }
+        if let TurnTrigger::Job(id) = &trigger
+            && self.offered.as_ref() != Some(id)
+        {
+            return Err(PlotError::JobGone { id: id.clone() });
         }
         let turn = TurnId::after(expected_pos).map_err(|_| PlotError::GenerationOverflow)?;
         let same_event = self

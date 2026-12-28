@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use lenticel_core::{
-    Board as _, BoardError, Lease as _, LeaseError, MemoryLease, MemoryPlot, PlotError, PlotStore,
-    TurnCommit,
+    Board as _, BoardError, JobError, Jobs as _, Lease as _, LeaseError, MemoryLease, MemoryPlot,
+    PlotError, PlotStore, TurnCommit,
 };
 use serde::Serialize;
 
-use crate::wire::{BoardRequest, LeaseRequest, Request, receive, send};
+use crate::wire::{BoardRequest, JobRequest, LeaseRequest, Request, receive, send};
 
 /// Serves `store` to every connection on `listener`, one thread each.
 ///
@@ -68,6 +68,7 @@ fn answer(
         Request::VerifyGeneration(generation) => {
             reply(stream, plot, |store| store.verify_generation(generation))
         }
+        Request::NextJob(generation) => reply(stream, plot, |store| store.next_job(generation)),
         Request::OpenTurn {
             generation,
             expected_pos,
@@ -140,6 +141,7 @@ fn answer(
         }),
         Request::Lease(request) => answer_lease(stream, lease, request),
         Request::Board(request) => answer_board(stream, plot, request),
+        Request::Jobs(request) => answer_jobs(stream, plot, &request),
     }
 }
 
@@ -165,6 +167,19 @@ fn answer_board(
             reply(stream, plot, |board| board.post(&notice).map_err(failed))
         }
         BoardRequest::Notice => reply(stream, plot, |board| board.notice().map_err(failed)),
+    }
+}
+
+fn answer_jobs(
+    stream: &UnixStream,
+    plot: &Mutex<MemoryPlot>,
+    request: &JobRequest,
+) -> io::Result<()> {
+    let failed = |error: JobError| PlotError::Backend(error.to_string());
+    match request {
+        JobRequest::Leave(job) => reply(stream, plot, |jobs| jobs.leave_job(job).map_err(failed)),
+        JobRequest::Find(id) => reply(stream, plot, |jobs| jobs.job(id).map_err(failed)),
+        JobRequest::Forget(id) => reply(stream, plot, |jobs| jobs.forget_job(id).map_err(failed)),
     }
 }
 

@@ -5,8 +5,9 @@ use std::net::TcpListener;
 
 use lenticel_core::{
     Arrival, CursorAdvance, EffectRecord, EffectSlot, FencedCommand, FencedReply, Generation,
-    InputPos, IntentOutcome, OpenedTurn, PlotError, PlotSnapshot, PlotState, PlotStore, Reception,
-    RecordedOutcome, SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger, UpstreamCursor,
+    InputPos, IntentOutcome, Job, OpenedTurn, PlotError, PlotSnapshot, PlotState, PlotStore,
+    Reception, RecordedOutcome, SessionBootstrap, TurnCommit, TurnId, TurnOrigin, TurnTrigger,
+    UpstreamCursor,
 };
 use lenticel_tls::public_authorities;
 use postgres::Config;
@@ -165,6 +166,11 @@ impl PlotStore for PostgresPlot {
             .ok_or_else(not_owned)?
             .link
             .call(move |session| session.write(generation, &Change::Unchanged))
+    }
+
+    /// Nobody can leave jobs here yet.
+    fn next_job(&mut self, generation: Generation) -> Result<Option<Job>, PlotError> {
+        self.verify_generation(generation).map(|()| None)
     }
 
     fn open_turn(

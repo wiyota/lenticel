@@ -5,7 +5,9 @@
 use std::os::unix::net::UnixListener;
 use std::thread;
 
-use lenticel_conformance::{answers_like_memory, calls, claim_and_keep, passes_on_offers};
+use lenticel_conformance::{
+    answers_like_memory, calls, claim_and_keep, does_jobs_like_memory, job_calls, passes_on_offers,
+};
 use lenticel_core::MemoryPlot;
 use lenticel_harness::{RemotePlot, serve};
 use proptest::prelude::*;
@@ -31,5 +33,13 @@ proptest! {
     fn a_remote_plot_answers_like_a_local_one(calls in prop::collection::vec(calls(), 1..60)) {
         let (mut remote, _dir) = remote();
         answers_like_memory(&mut remote, &calls);
+    }
+
+    #[test]
+    fn a_remote_plot_does_jobs_like_a_local_one(
+        calls in prop::collection::vec(job_calls(), 1..60),
+    ) {
+        let (mut remote, _dir) = remote();
+        does_jobs_like_memory(&mut remote, &calls);
     }
 }

@@ -260,4 +260,78 @@ module lenticel_test {
       .then(openNewSession(1, 500))
       .then(commitTurn(1))
       .expect(and { safety, plot.inputPos == 1, effectiveResumeCursor(plot) == 500 })
+
+  /// The runner dies after a request of a job. The next one does the same job again before the
+  /// one that came later, and before a timer: only then is the first request not sent twice.
+  run jobSurvivesCrashTest =
+    init
+      .then(beginClaim)
+      .then(finishClaim(1))
+      .then(leaveJob(2))
+      .then(leaveJob(1))
+      .then(openJobTurn(1))
+      .then(recordFreshIntent(1, 10, 0))
+      .then(transmitToOutside(1, 200))
+      .then(recordEffectOutcome(1))
+      .then(crashWorker(1))
+      .then(beginClaim)
+      .then(finishClaim(2))
+      .then(all { openJobTurn(2), assert(not(isAbandoned(plot, 2))) })
+      .then(replayCompletedEffect(2, 10, 0))
+      .then(commitTurn(2))
+      .expect(and {
+        safety,
+        plot.ended.get(2) == Replied,
+        plot.jobs == List(1),
+        worldSends.length() == 1,
+      })
+
+  /// A timer cannot take the place of a job that waits.
+  run timerWaitsForJobTest =
+    init
+      .then(beginClaim)
+      .then(finishClaim(1))
+      .then(leaveJob(1))
+      .then(openJobTurn(1))
+      .then(crashWorker(1))
+      .then(beginClaim)
+      .then(finishClaim(2))
+      .then(openInternalTurn(2))
+      .fail()
+
+  /// A job is withdrawn while its turn runs: the turn cannot commit, and the next runner goes on
+  /// with another event.
+  run withdrawnJobDoesNotCommitTest =
+    init
+      .then(beginClaim)
+      .then(finishClaim(1))
+      .then(leaveJob(1))
+      .then(openJobTurn(1))
+      .then(stageTurnOrBackgroundWrite(1, 1, 100))
+      .then(withdrawJob(1))
+      .then(commitTurn(1))
+      .expect(and { safety, workers.get(1).phase == Halted, plot.data.get(1) == 0 })
+      .then(beginClaim)
+      .then(finishClaim(2))
+      .then(openInternalTurn(2))
+      .then(commitTurn(2))
+      .expect(and { safety, plot.inputPos == 1, plot.ended.get(1) == Withdrawn })
+
+  /// A job that fails as often as it may is given up, and whoever left it is told.
+  run failingJobIsGivenUpTest =
+    init
+      .then(leaveJob(1))
+      .then(beginClaim)
+      .then(finishClaim(1))
+      .then(openJobTurn(1))
+      .then(crashWorker(1))
+      .then(beginClaim)
+      .then(finishClaim(2))
+      .then(openJobTurn(2))
+      .then(crashWorker(2))
+      .then(beginClaim)
+      .then(finishClaim(3))
+      .then(openJobTurn(3))
+      .then(skipPoisonTurn(3))
+      .expect(and { safety, plot.ended.get(1) == GivenUp, plot.jobs == List() })
 }
