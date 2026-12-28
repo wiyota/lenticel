@@ -233,16 +233,14 @@ impl PlotState {
         let same_event = self
             .open_turn
             .as_ref()
-            .filter(|open| *open.trigger() == trigger)
-            .map(OpenTurn::attempts);
-        let (earlier, abandoned) = match same_event {
-            Some(attempts) => (attempts, None),
-            None => (0, self.discard_abandoned(generation)?),
+            .filter(|open| *open.trigger() == trigger);
+        let (current, abandoned) = if let Some(open) = same_event {
+            let again = open.again(generation);
+            (again.ok_or(PlotError::GenerationOverflow)?, None)
+        } else {
+            let abandoned = self.discard_abandoned(generation)?;
+            (OpenTurn::first(turn, trigger, generation), abandoned)
         };
-        let attempts = earlier
-            .checked_add(1)
-            .ok_or(PlotError::GenerationOverflow)?;
-        let current = OpenTurn::new(turn, trigger, generation, attempts);
         self.open_turn = Some(current.clone());
         let prior_effects = self
             .effects

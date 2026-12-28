@@ -185,6 +185,7 @@ module lenticel_test {
       .then(openNewSession(2, 500))
       .then(openUpstreamTurn(2))
       .expect(and { safety, plot.open.attempts == 1, plot.open.event == { epoch: 2, cursor: 501 } })
+      .expect(openings == [{ turn: 1, since: 1 }, { turn: 1, since: 2 }])
       .then(commitTurn(2))
       .expect(and { safety, plot.inputPos == 1, effectiveResumeCursor(plot) == 501 })
 
@@ -235,7 +236,7 @@ module lenticel_test {
       .expect(and { safety, forgottenCursor == 102, effectiveResumeCursor(plot) == 102 })
       .then(openNewSession(2, 500))
       .then(openKeptTurn(2))
-      .expect(and { safety, plot.open.attempts == 2 })
+      .expect(and { safety, plot.open.attempts == 2, openings == [{ turn: 1, since: 1 }] })
       .then(replayCompletedEffect(2, 10, 0))
       .then(commitTurn(2))
       .then(openKeptTurn(2))

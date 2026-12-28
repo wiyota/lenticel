@@ -37,37 +37,83 @@ impl TurnTrigger {
     }
 }
 
+/// Name of a turn outside its Plot: every turn has a greater one than those opened before it.
+///
+/// A [`TurnId`] alone is not enough. A turn that is abandoned leaves its position to another event,
+/// whose turn then has the same [`TurnId`]. The generation that first delivered the event tells them
+/// apart. The number stays the same each time the event is delivered again, so that a service which
+/// keeps its replies to a turn's requests knows a request that is sent again, and may forget the
+/// replies once it hears of a later turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TurnNumber {
+    turn: TurnId,
+    since: Generation,
+}
+
+impl TurnNumber {
+    /// Names the turn at `turn` whose event `since` was the first generation to deliver.
+    #[must_use]
+    pub const fn new(turn: TurnId, since: Generation) -> Self {
+        Self { turn, since }
+    }
+
+    /// Position of the turn.
+    #[must_use]
+    pub const fn turn(self) -> TurnId {
+        self.turn
+    }
+
+    /// Generation that first delivered the event.
+    #[must_use]
+    pub const fn since(self) -> Generation {
+        self.since
+    }
+}
+
 /// Durable record of the turn holding `input_pos + 1`, kept until it commits, is skipped or is abandoned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OpenTurn {
-    turn: TurnId,
+    number: TurnNumber,
     trigger: TurnTrigger,
     opened_by: Generation,
     attempts: u32,
 }
 
 impl OpenTurn {
-    /// Records that `opened_by` is delivering `trigger` as `turn` for the `attempts`-th time.
+    /// Records that `generation` delivers `trigger` as `turn` for the first time.
     #[must_use]
-    pub const fn new(
-        turn: TurnId,
-        trigger: TurnTrigger,
-        opened_by: Generation,
-        attempts: u32,
-    ) -> Self {
+    pub const fn first(turn: TurnId, trigger: TurnTrigger, generation: Generation) -> Self {
         Self {
-            turn,
+            number: TurnNumber::new(turn, generation),
             trigger,
-            opened_by,
-            attempts,
+            opened_by: generation,
+            attempts: 1,
         }
+    }
+
+    /// Records that `generation` delivers the event once more, or `None` if it cannot be counted.
+    #[must_use]
+    pub fn again(&self, generation: Generation) -> Option<Self> {
+        Some(Self {
+            number: self.number,
+            trigger: self.trigger.clone(),
+            opened_by: generation,
+            attempts: self.attempts.checked_add(1)?,
+        })
     }
 
     /// Position-derived identifier of the turn.
     #[must_use]
     pub const fn turn(&self) -> TurnId {
-        self.turn
+        self.number.turn()
+    }
+
+    /// Name of the turn outside the Plot.
+    #[must_use]
+    pub const fn number(&self) -> TurnNumber {
+        self.number
     }
 
     /// Event the turn belongs to.
@@ -134,6 +180,12 @@ impl OpenedTurn {
     #[must_use]
     pub const fn turn(&self) -> TurnId {
         self.current.turn()
+    }
+
+    /// Name of the turn outside the Plot.
+    #[must_use]
+    pub const fn number(&self) -> TurnNumber {
+        self.current.number()
     }
 
     /// Delivery attempts of this event, this one included; above the limit the event MUST NOT be delivered.

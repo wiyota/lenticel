@@ -449,12 +449,15 @@ mod tests {
             .expect("session");
         let event = seq(1, b"101");
 
+        let mut number = None;
         for attempt in 1..=3 {
             let g = plot.claim().expect("claim").generation();
             let opened = plot
                 .open_turn(g, InputPos::ZERO, TurnTrigger::Upstream(event.clone()))
                 .expect("open");
             assert_eq!(opened.attempts(), attempt, "one more per delivery");
+            let number = *number.get_or_insert_with(|| opened.number());
+            assert_eq!(opened.number(), number, "the event keeps its number");
         }
 
         let snap = plot.claim().expect("operator's claim");
@@ -501,6 +504,8 @@ mod tests {
             Some(&timer(1)),
             "the lost turn is reported"
         );
+        let lost = opened.abandoned().map(OpenTurn::number);
+        assert!(lost < Some(opened.number()), "same position, later number");
         let draft = Draft::new();
         let origin = TurnOrigin::Upstream(&event);
         plot.commit_turn(&TurnCommit::new(

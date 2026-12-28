@@ -5,10 +5,12 @@ use std::fmt;
 
 use lenticel_core::{
     AmbiguousPolicy, EffectKey, EffectOccurrence, EffectRecord, EffectSlot, Generation,
-    IntentOutcome, OpenedTurn, PlotError, PlotStore, RecordedOutcome, ReplayDecision, TurnId,
+    IntentOutcome, OpenedTurn, PlotError, PlotStore, RecordedOutcome, ReplayDecision, TurnNumber,
     decide_turn_replay,
 };
 use sha2::{Digest as _, Sha256};
+
+use crate::service::RequestNumber;
 
 /// One request of the container, in the order they arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -78,7 +80,7 @@ type Effect = (EffectKey, EffectOccurrence);
 #[derive(Debug)]
 pub struct TurnEffects {
     generation: Generation,
-    turn: TurnId,
+    turn: TurnNumber,
     policy: AmbiguousPolicy,
     prior: BTreeMap<Effect, EffectRecord>,
     consumed: BTreeSet<Effect>,
@@ -96,7 +98,7 @@ impl TurnEffects {
     pub fn new(generation: Generation, opened: &OpenedTurn, policy: AmbiguousPolicy) -> Self {
         Self {
             generation,
-            turn: opened.turn(),
+            turn: opened.number(),
             policy,
             prior: opened.prior_effects().clone(),
             consumed: BTreeSet::new(),
@@ -122,6 +124,12 @@ impl TurnEffects {
     /// The event and the slot of a request that is being sent.
     pub(crate) fn origin(&self, request: RequestId) -> Option<(&[u8; 32], &EffectSlot)> {
         self.event.as_ref().zip(self.sending.get(&request))
+    }
+
+    /// The name of a request that is being sent.
+    pub(crate) fn number(&self, request: RequestId) -> Option<RequestNumber> {
+        let slot = self.sending.get(&request)?;
+        Some(RequestNumber::new(self.turn, slot))
     }
 
     /// Whether an earlier attempt may have sent this request too.
@@ -259,6 +267,6 @@ impl TurnEffects {
     }
 
     fn slot(&self, (key, occurrence): Effect) -> EffectSlot {
-        EffectSlot::new(self.turn, key, occurrence)
+        EffectSlot::new(self.turn.turn(), key, occurrence)
     }
 }

@@ -61,7 +61,11 @@ module lenticel {
     event: Event,
     openedBy: int,
     attempts: int,
+    since: int,
   }
+
+  /// `TurnNumber`: an open turn as others outside the Plot know it.
+  type TurnNumber = { turn: int, since: int }
 
   type JournalEntry =
     | EmptySlot
@@ -174,7 +178,7 @@ module lenticel {
 
   pure val NoEvent: Event = { epoch: 0, cursor: 0 }
 
-  pure val NoTurn: OpenTurn = { turn: 0, event: NoEvent, openedBy: 0, attempts: 0 }
+  pure val NoTurn: OpenTurn = { turn: 0, event: NoEvent, openedBy: 0, attempts: 0, since: 0 }
 
   pure def isUpstream(e: Event): bool = e.epoch > 0
 
@@ -357,6 +361,8 @@ module lenticel {
   var commitLog: List[CommitEvent]
   var mutationLog: List[MutationAudit]
   var explicitRetries: Set[Request]
+  /// The numbers of the turns that opened for a new event, in order.
+  var openings: List[TurnNumber]
 
   // ------------------------------------------------------------------
   // Initialization
@@ -387,6 +393,7 @@ module lenticel {
     commitLog' = List(),
     mutationLog' = List(),
     explicitRetries' = Set(),
+    openings' = [],
   }
 
   // ------------------------------------------------------------------
@@ -406,6 +413,7 @@ module lenticel {
     commitLog' = commitLog,
     mutationLog' = mutationLog,
     explicitRetries' = explicitRetries,
+    openings' = openings,
   }
 
   /// `receive`: keeps the event after the resume cursor, before upstream hears of it, also
@@ -430,6 +438,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog.append({ writerGen: g, plotGen: plot.generation }),
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -447,6 +456,7 @@ module lenticel {
     commitLog' = commitLog,
     mutationLog' = mutationLog,
     explicitRetries' = explicitRetries,
+    openings' = openings,
   }
 
   /// Step 1 of `claim()`: raise `plot.generation` FIRST.
@@ -467,6 +477,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog.append({ writerGen: nextGen, plotGen: nextGen }),
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -491,6 +502,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -509,6 +521,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -543,6 +556,7 @@ module lenticel {
       worldSends' = worldSends,
       commitLog' = commitLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -557,6 +571,8 @@ module lenticel {
     val turn = plot.inputPos + 1
     val sameEvent = plot.open.turn == turn and plot.open.event == event
     val attempts = if (sameEvent) plot.open.attempts + 1 else 1
+    // The generation that first delivered the event names the turn, with its position.
+    val since = if (sameEvent) plot.open.since else g
     val effects = if (sameEvent) plot.effects else pruneTurnEffects(plot.effects, turn)
     val opened = {
       turn: turn,
@@ -573,7 +589,7 @@ module lenticel {
         plot.open.turn == 0 or sameEvent or isAbandoned(plot, g),
         plot' = {
           ...plot,
-          open: { turn: turn, event: event, openedBy: g, attempts: attempts },
+          open: { turn: turn, event: event, openedBy: g, attempts: attempts, since: since },
           effects: effects,
         },
         workers' = workers.put(g, {
@@ -581,10 +597,12 @@ module lenticel {
           draft: EmptyDraft,
         }),
         mutationLog' = mutationLog.append({ writerGen: g, plotGen: plot.generation }),
+        openings' = if (sameEvent) openings else openings.append({ turn: turn, since: since }),
       } else all {
         plot' = plot,
         workers' = workers.put(g, { phase: Halted, draft: EmptyDraft }),
         mutationLog' = mutationLog,
+        openings' = openings,
       },
       epochEventsReceived' = epochEventsReceived,
       forgottenCursor' = forgottenCursor,
@@ -642,6 +660,7 @@ module lenticel {
       keptLog' = keptLog,
       worldSends' = worldSends,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -662,6 +681,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -687,6 +707,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -713,6 +734,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -748,6 +770,7 @@ module lenticel {
       worldSends' = worldSends,
       commitLog' = commitLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -768,6 +791,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -803,6 +827,7 @@ module lenticel {
       worldSends' = worldSends,
       commitLog' = commitLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -824,6 +849,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -845,11 +871,13 @@ module lenticel {
         }),
         mutationLog' = mutationLog.append({ writerGen: g, plotGen: plot.generation }),
         explicitRetries' = explicitRetries.union(Set(requestOf(a.event, slot))),
+        openings' = openings,
       } else all {
         plot' = plot,
         workers' = workers.put(g, { phase: Halted, draft: EmptyDraft }),
         mutationLog' = mutationLog,
         explicitRetries' = explicitRetries,
+        openings' = openings,
       },
       epochEventsReceived' = epochEventsReceived,
       forgottenCursor' = forgottenCursor,
@@ -881,6 +909,7 @@ module lenticel {
       commitLog' = commitLog,
       mutationLog' = mutationLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -914,6 +943,7 @@ module lenticel {
       worldSends' = worldSends,
       commitLog' = commitLog,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -949,6 +979,7 @@ module lenticel {
       keptLog' = keptLog,
       worldSends' = worldSends,
       explicitRetries' = explicitRetries,
+      openings' = openings,
     }
   }
 
@@ -1079,6 +1110,17 @@ module lenticel {
       (s.turn <= plot.inputPos) implies isEmptyEntry(plot.effects.get(s))
     )
 
+  /// Every turn has a greater number than all that were opened before it, also one that takes the
+  /// position of an abandoned turn. A service that keeps the replies to a turn's requests can so
+  /// tell whose they are, and which it may forget.
+  // @invariant
+  val laterTurnsHaveGreaterNumbers: bool = openings.indices().forall(i =>
+    openings.indices().forall(j => i < j implies or {
+      openings[i].turn < openings[j].turn,
+      openings[i].turn == openings[j].turn and openings[i].since < openings[j].since,
+    })
+  )
+
   /// Conjunction of all safety invariants.
   // @invariant
   val safety: bool = and {
@@ -1091,5 +1133,6 @@ module lenticel {
     nothingForgottenIsNeeded,
     keptEventsAreHandled,
     cleanJournalAfterCommit,
+    laterTurnsHaveGreaterNumbers,
   }
 }
