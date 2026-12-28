@@ -371,9 +371,9 @@ pub enum PlotError {
         /// Event whose turn is next.
         next: UpstreamCursor,
     },
-    /// The job was not offered by [`PlotStore::next_job`], or was withdrawn since. If the call was
-    /// to end its turn, the container did work that cannot be kept, so the caller MUST kill it and
-    /// claim again.
+    /// The job was not offered by [`PlotStore::next_job`] since the claim, or was withdrawn since.
+    /// If the call was to end its turn, the container did work that cannot be kept, so the caller
+    /// MUST kill it and claim again.
     JobGone {
         /// Job that does not wait.
         id: JobId,

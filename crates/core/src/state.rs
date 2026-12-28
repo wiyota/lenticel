@@ -97,6 +97,8 @@ impl PlotState {
         };
         // Fence FIRST, then snapshot state.
         self.generation = Some(next_gen);
+        // The job was handed to the owner before.
+        self.offered = None;
         Ok(
             PlotSnapshot::new(next_gen, self.input_pos, self.open_turn.clone())
                 .with_session_state(self.session_bootstrap.clone(), self.upstream_cursor.clone())

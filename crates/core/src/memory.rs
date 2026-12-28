@@ -336,6 +336,9 @@ mod tests {
     /// Opens `trigger` at position 1, completes one request in it, then loses the runner.
     fn die_after_one_request(plot: &mut MemoryPlot, trigger: TurnTrigger) -> Generation {
         let g = plot.claim().expect("claim").generation();
+        if matches!(trigger, TurnTrigger::Job(_)) {
+            assert!(next(plot, g).is_some(), "offered");
+        }
         let turn = plot
             .open_turn(g, InputPos::ZERO, trigger)
             .expect("open")
@@ -795,8 +798,6 @@ mod tests {
     fn an_unfinished_job_comes_first_and_keeps_its_journal() {
         let mut plot = MemoryPlot::new();
         let first = leave(&mut plot, 9);
-        let g1 = plot.claim().expect("claim").generation();
-        assert_eq!(next(&mut plot, g1), Some(first.clone()), "offered");
         // It dies after a request, and the next one is there before another job comes.
         let g = die_after_one_request(&mut plot, TurnTrigger::Job(first.clone()));
         let _later = leave(&mut plot, 1);
@@ -806,10 +807,12 @@ mod tests {
             turn: TurnId::FIRST,
         };
         assert_eq!(refused, Err(still), "a timer waits for the job");
-        assert_eq!(next(&mut plot, g), Some(first.clone()), "the same again");
-        let opened = plot
-            .open_turn(g, InputPos::ZERO, TurnTrigger::Job(first))
-            .expect("open");
+        let job = TurnTrigger::Job(first.clone());
+        let unasked = plot.open_turn(g, InputPos::ZERO, job.clone());
+        let gone = PlotError::JobGone { id: first.clone() };
+        assert_eq!(unasked, Err(gone), "it was offered to the owner before");
+        assert_eq!(next(&mut plot, g), Some(first), "the same again");
+        let opened = plot.open_turn(g, InputPos::ZERO, job).expect("open");
         assert_eq!(opened.attempts(), 2, "the second try");
         assert_eq!(opened.prior_effects().len(), 1, "knows its request");
     }
@@ -851,8 +854,6 @@ mod tests {
     fn the_turn_of_a_withdrawn_job_cannot_end_and_makes_room() {
         let mut plot = MemoryPlot::new();
         let job = leave(&mut plot, 1);
-        let g1 = plot.claim().expect("claim").generation();
-        assert!(next(&mut plot, g1).is_some(), "offered");
         let g2 = die_after_one_request(&mut plot, TurnTrigger::Job(job.clone()));
         assert!(next(&mut plot, g2).is_some(), "offered again");
         let _opened = plot
