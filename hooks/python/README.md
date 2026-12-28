@@ -15,13 +15,15 @@ Python loads `sitecustomize.py` from there when it starts. Needs CPython 3.11 to
 For a program that asks for its events again and again, `LENTICEL_POLLS="/getUpdates"` names the
 ends of the paths that it asks at.
 
+`LENTICEL_SERVES="8080"` is the port of the program's own server, if the runner calls it with jobs.
+
 It does the same as the [Node.js preload](../node/README.md), which also describes the control
 protocol:
 
 - **Redirects connections.** The named hosts resolve to loopback addresses, and connections to those
   go to Lenticel. TLS ends there.
-- **Tells when a turn is over.** Work that starts from data on a `LENTICEL_EVENTS` connection
-  belongs to the open turn: callbacks, and tasks until they end. A task that was there before, such
+- **Tells when a turn is over.** Work that starts from data on a `LENTICEL_EVENTS` connection, or on
+  one that the `LENTICEL_SERVES` server accepted, belongs to the open turn: callbacks, and tasks until they end. A task that was there before, such
   as the one that reads the events, belongs to the turn until it waits again on the same line as
   before the event.
 - **Marks background requests** that no event caused with the header `lenticel-turn: none`. Requests
@@ -49,4 +51,6 @@ as it is without Lenticel.
   objects, NumPy and other threads, and which of two concurrent tasks draws first.
 - With `LENTICEL_POLLS`, a program without asyncio works if its main thread handles its events before
   it asks for the next ones. If it handles them in threads of its own, its turns are over too early.
+- A `LENTICEL_SERVES` server that handles its requests in threads, as with WSGI, draws other random
+  values each time.
 - The program's own `sitecustomize` module is not loaded.

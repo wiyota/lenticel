@@ -18,6 +18,7 @@ import threading
 import time
 import weakref
 from asyncio import base_events, base_subprocess, events, futures, selector_events
+from contextlib import contextmanager
 from typing import NamedTuple
 
 from . import origin, redirect
@@ -27,6 +28,8 @@ from .chance import Chance
 PATIENCE = 1.0
 # Longest sleep of a task that the turn waits for.
 LONGEST_SLEEP = 5.0
+# The class of all tasks, before `install` puts another in its place.
+_TASK = asyncio.Task
 
 
 class Turn:
@@ -115,8 +118,9 @@ class Connecting:
 class Turns:
     """Follows the turns of a program that handles its events in one event loop."""
 
-    def __init__(self, polls: str = "") -> None:
-        """`polls` is as in LENTICEL_POLLS."""
+    def __init__(self, polls: str = "", serves: int | None = None) -> None:
+        """`polls` and `serves` are as in LENTICEL_POLLS and LENTICEL_SERVES."""
+        self._serves = serves
         self._lock = threading.RLock()
         self._polls = Polls(polls)
         self._current: Turn | None = None
@@ -177,6 +181,7 @@ class Turns:
         create_task = base_events.BaseEventLoop.create_task
         transport = selector_events._SelectorSocketTransport
         read_ready, write = transport._read_ready, transport.write
+        connect = transport.__init__
         writelines, lost = transport.writelines, transport._call_connection_lost
         timer_init = events.TimerHandle.__init__
         is_event_socket = redirect.is_event_socket
@@ -212,12 +217,26 @@ class Turns:
             turns._dropped(id(handle))
 
         def loop_create_task(loop, coro, **kwargs):
-            cause = turns._cause_now()
-            task = create_task(loop, coro, **kwargs)
-            if cause is not None and not task.done():
-                turns._goes_on(task, cause)
-                task.add_done_callback(turns._ended)
+            with turns._creating() as created:
+                task = created(create_task(loop, coro, **kwargs))
             return task
+
+        class Task(asyncio.Task):
+            """A task that the program may also create without its event loop."""
+
+            def __init__(self, *args, **kwargs):
+                with turns._creating() as created:
+                    super().__init__(*args, **kwargs)
+                    created(self)
+
+        def transport_init(self, loop, sock, *args, **kwargs):
+            before = turns._cause
+            if turns._serves is not None and redirect.follow_accepted(sock, turns._serves):
+                turns._cause = turns._cause_by_event()
+            try:
+                connect(self, loop, sock, *args, **kwargs)
+            finally:
+                turns._cause = before
 
         def transport_read_ready(self):
             before = turns._cause
@@ -301,7 +320,30 @@ class Turns:
         events.Handle._run = handle_run
         events.Handle.cancel = handle_cancel
         base_events.BaseEventLoop.create_task = loop_create_task
+        transport.__init__ = transport_init
+        asyncio.Task = asyncio.tasks.Task = Task
+        if hasattr(asyncio, "create_eager_task_factory"):
+            factory = asyncio.create_eager_task_factory(Task)
+            asyncio.eager_task_factory = asyncio.tasks.eager_task_factory = factory
         transport._read_ready = transport_read_ready
+
+    @contextmanager
+    def _creating(self):
+        """Yields what to pass a task to that was created here."""
+        cause = self._cause_now()
+
+        def created(task: asyncio.Task) -> asyncio.Task:
+            if cause is not None and not task.done() and task not in self._tasks:
+                self._goes_on(task, cause)
+                task.add_done_callback(self._ended)
+            return task
+
+        # A task may begin at once, before it is known.
+        before, self._cause = self._cause, cause
+        try:
+            yield created
+        finally:
+            self._cause = before
 
     def _cause_by_event(self) -> Cause | None:
         """An event came that belongs to the open turn, or whose turn is not known."""
@@ -420,7 +462,7 @@ def _is_blocking() -> bool:
 def _task_of(handle: events.Handle) -> asyncio.Task | None:
     """The task that `handle` continues, if any."""
     owner = getattr(handle._callback, "__self__", None)
-    return owner if isinstance(owner, asyncio.Task) else None
+    return owner if isinstance(owner, _TASK) else None
 
 
 def _place(task: asyncio.Task) -> tuple:

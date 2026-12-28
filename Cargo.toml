@@ -19,7 +19,7 @@ bytes = "1.10"
 fastrand = "2.3"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 http-body-util = "0.1"
-hyper = { version = "1.7", features = ["http1", "server"] }
+hyper = { version = "1.7", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 lenticel-conformance = { path = "crates/conformance" }

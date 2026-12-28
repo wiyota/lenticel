@@ -48,6 +48,17 @@ def is_event_socket(sock: object) -> bool:
     return getattr(sock, "_sock", sock) in _event_sockets
 
 
+def follow_accepted(sock: socket.socket, port: int) -> bool:
+    """Has `sock` count as a connection that brings events if the server at `port` accepted it."""
+    try:
+        is_accepted = sock.getsockname()[1:2] == (port,)
+    except OSError:
+        return False
+    if is_accepted:
+        _event_sockets.add(sock)
+    return is_accepted
+
+
 def is_routed_socket(sock: object) -> bool:
     """Whether `sock` is a connection for requests that goes to Lenticel."""
     return getattr(sock, "_sock", sock) in _routed_sockets

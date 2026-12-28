@@ -4,24 +4,28 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 
 use lenticel_core::{
-    CursorAdvance, Draft, Generation, InputPos, PlotSnapshot, PlotStore, Reception, TurnCommit,
-    TurnId, TurnOrigin, TurnTrigger,
+    CursorAdvance, Draft, Generation, InputPos, Job, JobEnd, PlotError, PlotSnapshot, PlotStore,
+    Reception, TurnCommit, TurnId,
 };
-use lenticel_http::{Destinations, EffectPort, PortEvent};
+use lenticel_http::{Destinations, EffectPort, JobReply, PortEvent};
 use tokio::net::TcpListener;
 
 use crate::control::{Control, Report};
 use crate::death::{Deadline, Death};
+use crate::front::{Front, Hands, Knock};
 use crate::guest::Guest;
 use crate::inbox::{Event, Inbox};
 use crate::line::{Happening, Line, Source, Write};
+use crate::task::{Kind, Order, Task};
 use crate::worker::{FailedEvent, Requests, Stopped, Worker};
 
 /// The turn that is open.
 #[derive(Debug)]
 struct Running {
     turn: TurnId,
-    event: Event,
+    task: Task,
+    /// How the task ends if it is a job.
+    end: JobEnd,
     /// The program is idle, but the runner still sends one of its requests.
     is_waiting_for_requests: Draining,
 }
@@ -38,6 +42,19 @@ struct Ports<L> {
     line: L,
     effects: EffectPort,
     control: Control,
+    /// If the program takes jobs.
+    front: Option<Front>,
+}
+
+impl<L: Line> Ports<L> {
+    /// Gives the program the task of `turn`.
+    fn deliver(&mut self, turn: u64, task: &Task) {
+        match (task, &mut self.front) {
+            (Task::Event(event), _) => self.line.deliver(turn, event),
+            (Task::Job(job), Some(front)) => front.hand(job.clone()),
+            (Task::Job(_), None) => tracing::error!(turn, "a job without a server"),
+        }
+    }
 }
 
 /// What a run waits for.
@@ -47,6 +64,7 @@ enum Input {
     Line(Happening),
     Request(Option<PortEvent>),
     Report(Report),
+    Front(Knock),
 }
 
 /// One run of the program.
@@ -56,6 +74,7 @@ pub(crate) struct Life<'a> {
     generation: Generation,
     position: InputPos,
     inbox: Inbox,
+    order: Order,
     running: Option<Running>,
     deadline: Deadline,
 }
@@ -77,6 +96,7 @@ pub(crate) async fn live(
         generation: snapshot.generation(),
         position: snapshot.input_pos(),
         inbox,
+        order: Order::of(snapshot),
         running: None,
         deadline: Deadline::start(),
     };
@@ -99,7 +119,13 @@ impl Life<'_> {
         let effects = TcpListener::bind("127.0.0.1:0").await?;
         let control = Control::listen().await?;
         let destinations = self.worker.destinations()?;
-        let mut guest = self.worker.start(vec![
+        let (front, reserved) = self.worker.front().await?.unzip();
+        if front.is_none() && self.order == Order::Unfinished(Kind::Job) {
+            let why = "the Plot has an unfinished job, which this worker does not take";
+            return Err(Stopped::Unusable(why.to_owned()).into());
+        }
+        let port = front.as_ref().map(|front| front.port().to_string());
+        let mut settings = vec![
             (
                 "LENTICEL_EVENTS",
                 line.route().unwrap_or_default().to_owned(),
@@ -113,11 +139,17 @@ impl Life<'_> {
                 destinations.polls().collect::<Vec<_>>().join(","),
             ),
             ("LENTICEL_CONTROL", control.address().to_string()),
-        ])?;
+        ];
+        if let Some(port) = port {
+            settings.extend([("PORT", port.clone()), ("LENTICEL_SERVES", port)]);
+        }
+        drop(reserved);
+        let mut guest = self.worker.start(settings)?;
         let mut ports = Ports {
             line,
             effects: EffectPort::new(self.generation, effects, destinations)?,
             control,
+            front,
         };
         let death = tokio::select! {
             death = self.serve(&mut ports, &mut guest, store) => death,
@@ -142,12 +174,18 @@ impl Life<'_> {
             }
             self.open_turn(ports, store).await?;
             let room = self.inbox.room();
+            let hands = if self.running.is_some() {
+                Hands::Full
+            } else {
+                Hands::Free
+            };
             let input = tokio::select! {
                 () = guest.ended() => Input::Gone,
                 () = self.deadline.passed() => Input::Overdue,
                 happening = ports.line.next(room) => Input::Line(happening?),
                 request = ports.effects.next() => Input::Request(request),
                 report = ports.control.next() => Input::Report(report?),
+                Some(knock) = knock(ports.front.as_mut(), hands) => Input::Front(knock?),
             };
             self.react(input, ports, store).await?;
         }
@@ -177,6 +215,8 @@ impl Life<'_> {
                 self.wait_again(ports).await
             }
             Input::Report(report) => self.report(report, ports, store),
+            Input::Front(Knock::Changed) => Ok(()),
+            Input::Front(Knock::Replied(reply)) => self.replied(&reply, ports).await,
         }
     }
 
@@ -196,20 +236,23 @@ impl Life<'_> {
                 ports.line.written(write, reception)
             }
             Happening::Reached(turn) => {
-                if self.running.is_some() {
+                if self.has_event() {
                     ports.control.wait(turn).await?;
                 }
                 Ok(())
             }
             // The program may reconnect between turns.
-            Happening::Interrupted => match &self.running {
-                Some(_) => Err(Death::restart(
-                    "the program lost its connection during a turn",
-                )),
-                None => Ok(()),
-            },
-            Happening::Changed => Ok(()),
+            Happening::Interrupted if self.has_event() => Err(Death::restart(
+                "the program lost its connection during a turn",
+            )),
+            Happening::Interrupted | Happening::Changed => Ok(()),
         }
+    }
+
+    /// Whether the open turn is about an event of the service.
+    fn has_event(&self) -> bool {
+        let running = self.running.as_ref();
+        running.is_some_and(|running| running.task.kind() == Kind::Event)
     }
 
     /// Keeps what the service sent before the service may forget it, also while a turn is open.
@@ -229,68 +272,119 @@ impl Life<'_> {
         }
     }
 
-    /// Opens a turn for the next event if the program is ready for it.
+    /// Opens a turn for the next event or job if the program is ready for it.
     ///
-    /// Events that failed too often are given up on the way.
+    /// Those that failed too often are given up on the way.
     async fn open_turn(
         &mut self,
         ports: &mut Ports<impl Line>,
         store: &mut impl PlotStore,
     ) -> Result<(), Death> {
-        while ports.control.is_connected()
-            && self.running.is_none()
-            && self
-                .inbox
-                .next()
-                .is_some_and(|event| ports.line.is_ready(event))
-        {
-            self.try_next(ports, store).await?;
+        while ports.control.is_connected() && self.running.is_none() {
+            let Some(task) = self.next_task(ports, store)? else {
+                break;
+            };
+            self.begin(task, ports, store).await?;
         }
         Ok(())
     }
 
-    async fn try_next(
+    fn next_task(
         &mut self,
         ports: &mut Ports<impl Line>,
         store: &mut impl PlotStore,
-    ) -> Result<(), Death> {
-        let Some(event) = self.inbox.next().cloned() else {
-            return Ok(());
+    ) -> Result<Option<Task>, Death> {
+        for kind in self.order.kinds() {
+            let task = match kind {
+                Kind::Event => {
+                    let event = self.inbox.next();
+                    let event = event.filter(|event| ports.line.is_ready(event));
+                    event.cloned().map(Task::Event)
+                }
+                Kind::Job => self.next_job(ports.front.as_mut(), store)?.map(Task::Job),
+            };
+            if task.is_some() {
+                return Ok(task);
+            }
+        }
+        Ok(None)
+    }
+
+    fn next_job(
+        &mut self,
+        front: Option<&mut Front>,
+        store: &mut impl PlotStore,
+    ) -> Result<Option<Job>, Death> {
+        let Some(front) = front.filter(|front| front.is_looking()) else {
+            return Ok(None);
         };
+        let job = store.next_job(self.generation)?;
+        if job.is_none() {
+            front.found_none();
+            // One that an earlier program did not finish was withdrawn.
+            self.order = Order::First(Kind::Event);
+        }
+        Ok(job)
+    }
+
+    async fn begin(
+        &mut self,
+        task: Task,
+        ports: &mut Ports<impl Line>,
+        store: &mut impl PlotStore,
+    ) -> Result<(), Death> {
         let generation = self.generation;
-        let trigger = TurnTrigger::Upstream(event.cursor().clone());
-        let opened = store.open_turn(generation, self.position, trigger)?;
+        let opened = match store.open_turn(generation, self.position, task.trigger()) {
+            // It was withdrawn just now.
+            Err(PlotError::JobGone { .. }) => return Ok(()),
+            opened => opened?,
+        };
         let turn = opened.turn();
-        let Some(effects) = self.worker.effects(generation, &opened, event.text()) else {
-            return self.give_up(turn, store);
+        let bytes = task.bytes();
+        let effects = self.worker.effects(generation, &opened, &bytes);
+        let Some(effects) = effects else {
+            return self.give_up(turn, &task, store);
         };
         ports.effects.begin(effects);
         tracing::debug!(%turn, attempt = opened.attempts(), "turn opened");
-        let seed = self.worker.seed(event.text());
-        ports.control.begin(turn, seed).await?;
+        ports.control.begin(turn, self.worker.seed(&bytes)).await?;
         self.running = Some(Running {
             turn,
-            event,
+            task,
+            end: JobEnd::GivenUp,
             is_waiting_for_requests: Draining::No,
         });
         self.extend_turn(&ports.effects);
         Ok(())
     }
 
-    /// Handles an event that failed as often as it may.
-    fn give_up(&mut self, turn: TurnId, store: &mut impl PlotStore) -> Result<(), Death> {
-        let (FailedEvent::Skip, Some(event)) = (self.worker.failed_event(), self.inbox.next())
-        else {
+    /// Ends the turn of a task that failed as often as it may.
+    fn give_up(
+        &mut self,
+        turn: TurnId,
+        task: &Task,
+        store: &mut impl PlotStore,
+    ) -> Result<(), Death> {
+        // Whoever left a job learns how it ended, so it needs no operator.
+        if task.kind() == Kind::Event && self.worker.failed_event() == FailedEvent::Stop {
             return Err(Death::Final(Stopped::Quarantined(turn)));
-        };
+        }
         let next = InputPos::new(turn.get());
         let step = CursorAdvance::try_new(self.position, next)?;
-        let origin = TurnOrigin::Upstream(event.cursor());
+        let origin = task.origin(&JobEnd::GivenUp);
         store.skip_poison_turn(self.generation, turn, step, origin)?;
-        self.position = next;
-        self.inbox.finished();
-        tracing::error!(%turn, "gave up an event that failed too often");
+        self.finished(next, task.kind());
+        tracing::error!(%turn, kind = ?task.kind(), "gave up what failed too often");
         Ok(())
+    }
+
+    /// The turn of work of `kind` ended at `position`.
+    fn finished(&mut self, position: InputPos, kind: Kind) {
+        self.position = position;
+        self.order = Order::after(kind);
+        if kind == Kind::Event {
+            self.inbox.finished();
+        }
     }
 
     fn extend_turn(&mut self, effects: &EffectPort) {
@@ -317,7 +411,7 @@ impl Life<'_> {
         };
         match report {
             Report::Begun(turn) if turn == running.turn.get() => {
-                ports.line.deliver(turn, &running.event);
+                ports.deliver(turn, &running.task);
                 Ok(())
             }
             Report::Idle(turn) if turn == running.turn.get() => {
@@ -329,6 +423,20 @@ impl Life<'_> {
             }
             Report::Connected | Report::Begun(_) | Report::Idle(_) => Ok(()),
         }
+    }
+
+    /// The program replied to the job of the open turn, but may still work on it.
+    async fn replied(
+        &mut self,
+        reply: &JobReply,
+        ports: &mut Ports<impl Line>,
+    ) -> Result<(), Death> {
+        if let Some(running) = &mut self.running {
+            running.end = JobEnd::Reply(reply.encode());
+            ports.control.wait(running.turn.get()).await?;
+        }
+        self.extend_turn(&ports.effects);
+        Ok(())
     }
 
     /// Asks the program again once its last request has an answer to work on.
@@ -354,17 +462,21 @@ impl Life<'_> {
         let consumed = ports.effects.end()?;
         let next = InputPos::new(running.turn.get());
         let step = CursorAdvance::try_new(self.position, next)?;
-        let origin = TurnOrigin::Upstream(running.event.cursor());
+        let origin = running.task.origin(&running.end);
         let draft = Draft::new();
         let generation = self.generation;
         let commit = TurnCommit::new(generation, running.turn, step, origin, &draft);
         store.commit_turn(&commit.with_consumed(&consumed))?;
-        self.position = next;
+        self.finished(next, running.task.kind());
         tracing::debug!(turn = %running.turn, requests = consumed.len(), "turn committed");
         self.deadline = Deadline::NONE;
-        self.inbox.finished();
         Ok(())
     }
+}
+
+/// Waits for `front`, if there is one.
+async fn knock(front: Option<&mut Front>, hands: Hands) -> Option<Result<Knock, Death>> {
+    Some(front?.next(hands).await)
 }
 
 /// The setting that sends requests for each destination to `port`.

@@ -9,21 +9,26 @@ use lenticel_core::{
 };
 use lenticel_http::{Destination, DestinationError, Destinations, TurnEffects};
 use lenticel_ws::discord::LinkError;
+use tokio::net::TcpListener;
 use tokio::time::sleep;
 
 use crate::control::Seed;
 use crate::death::Death;
 use crate::discord::Discord;
+use crate::front::Front;
 use crate::guest::{Guest, Program};
 use crate::life::live;
 use crate::line::Source;
 use crate::path::Service;
+use crate::quiet::{Quiet, Silence};
 use crate::slack::Slack;
 use crate::telegram::Telegram;
 use crate::twitch::Twitch;
 
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+/// Largest reply to a job, unless [`Worker::largest_reply`] says otherwise.
+const LARGEST_REPLY: usize = 1024 * 1024;
 
 /// What to do about an event that failed as often as it may.
 #[non_exhaustive]
@@ -56,6 +61,8 @@ pub enum Platform {
     Telegram(Telegram),
     /// A bot on Twitch.
     Twitch(Twitch),
+    /// None. The program only takes jobs.
+    Quiet(Quiet),
 }
 
 impl From<Discord> for Platform {
@@ -82,6 +89,21 @@ impl From<Twitch> for Platform {
     }
 }
 
+impl From<Quiet> for Platform {
+    fn from(quiet: Quiet) -> Self {
+        Self::Quiet(quiet)
+    }
+}
+
+/// What a worker does about the jobs in its Plot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Jobs {
+    /// They wait.
+    Left,
+    /// The program gets them.
+    Handed,
+}
+
 /// A program, the service whose events it handles, and the limits it runs under.
 #[derive(Debug, Clone)]
 pub struct Worker {
@@ -93,6 +115,8 @@ pub struct Worker {
     on_failure: FailedEvent,
     turn_timeout: Duration,
     hold_timeout: Duration,
+    jobs: Jobs,
+    largest_reply: usize,
 }
 
 impl Worker {
@@ -100,18 +124,29 @@ impl Worker {
     ///
     /// By default a request that may or may not have been sent stops the
     /// runner, an event is tried 5 times, and a turn may be silent for 5 minutes,
-    /// or for 30 seconds if it does not repeat what an earlier attempt sent.
+    /// or for 30 seconds if it does not repeat what an earlier attempt sent. Jobs are left alone,
+    /// unless `platform` is [`Quiet`].
     #[must_use]
     pub fn new(program: Program, platform: impl Into<Platform>) -> Self {
+        let platform = platform.into();
+        let jobs = match platform {
+            Platform::Quiet(_) => Jobs::Handed,
+            Platform::Discord(_)
+            | Platform::Slack(_)
+            | Platform::Telegram(_)
+            | Platform::Twitch(_) => Jobs::Left,
+        };
         Self {
             program,
-            platform: platform.into(),
+            platform,
             services: Destinations::new(),
             policy: AmbiguousPolicy::Halt,
             max_attempts: 5,
             on_failure: FailedEvent::Skip,
             turn_timeout: Duration::from_secs(300),
             hold_timeout: Duration::from_secs(30),
+            jobs,
+            largest_reply: LARGEST_REPLY,
         }
     }
 
@@ -140,6 +175,40 @@ impl Worker {
     pub const fn on_failure(mut self, choice: FailedEvent) -> Self {
         self.on_failure = choice;
         self
+    }
+
+    /// Hands the program the [jobs](lenticel_core::Jobs) in its Plot too, one per turn and in turns
+    /// with the events.
+    ///
+    /// The payload of each is a [`JobRequest`](lenticel_http::JobRequest). The program gets it
+    /// with an HTTP server of its own, which has to listen on this machine at the port in the
+    /// environment variable `PORT`. Its response, whatever the status, is the end of the job, as a
+    /// [`JobReply`](lenticel_http::JobReply). All that reaches this server belongs to the
+    /// open turn, so nothing else should call it.
+    ///
+    /// A job that failed as often as an event may is always given up, because whoever left it
+    /// learns that.
+    #[must_use]
+    pub const fn with_jobs(mut self) -> Self {
+        self.jobs = Jobs::Handed;
+        self
+    }
+
+    /// Longest body of a reply to a job, in bytes. A longer one is replaced by an error. It is
+    /// 1 MiB by default.
+    #[must_use]
+    pub const fn largest_reply(mut self, bytes: usize) -> Self {
+        self.largest_reply = bytes;
+        self
+    }
+
+    /// The server of the program that takes jobs, if it does, and what keeps its port until the
+    /// program starts.
+    pub(crate) async fn front(&self) -> std::io::Result<Option<(Front, TcpListener)>> {
+        match self.jobs {
+            Jobs::Left => Ok(None),
+            Jobs::Handed => Front::reserve(self.largest_reply).await.map(Some),
+        }
     }
 
     pub(crate) const fn failed_event(&self) -> FailedEvent {
@@ -171,6 +240,7 @@ impl Worker {
             Platform::Slack(slack) => slack.urls().into_iter().map(at).collect(),
             Platform::Telegram(telegram) => telegram.urls().into_iter().map(at).collect(),
             Platform::Twitch(twitch) => twitch.urls().into_iter().map(at).collect(),
+            Platform::Quiet(_) => Ok(Vec::new()),
         }
     }
 
@@ -179,7 +249,10 @@ impl Worker {
     pub(crate) fn listen(&self) -> Result<(), Stopped> {
         match &self.platform {
             Platform::Twitch(twitch) => twitch.listen(),
-            Platform::Discord(_) | Platform::Slack(_) | Platform::Telegram(_) => Ok(()),
+            Platform::Discord(_)
+            | Platform::Slack(_)
+            | Platform::Telegram(_)
+            | Platform::Quiet(_) => Ok(()),
         }
     }
 
@@ -205,6 +278,7 @@ impl Worker {
             Platform::Slack(slack) => slack.add_to(self.services.clone()),
             Platform::Telegram(telegram) => telegram.add_to(self.services.clone()),
             Platform::Twitch(twitch) => twitch.add_to(self.services.clone()),
+            Platform::Quiet(_) => Ok(self.services.clone()),
         }
     }
 
@@ -213,21 +287,22 @@ impl Worker {
         &self,
         generation: Generation,
         opened: &OpenedTurn,
-        event: &str,
+        event: &[u8],
     ) -> Option<TurnEffects> {
         (opened.attempts() <= self.max_attempts)
-            .then(|| TurnEffects::new(generation, opened, self.policy).for_event(event.as_bytes()))
+            .then(|| TurnEffects::new(generation, opened, self.policy).for_event(event))
     }
 
     /// What the program draws random values from while it handles `event`.
-    pub(crate) fn seed(&self, event: &str) -> Seed {
+    pub(crate) fn seed(&self, event: &[u8]) -> Seed {
         let token = match &self.platform {
             Platform::Discord(discord) => discord.token(),
             Platform::Slack(slack) => slack.token(),
             Platform::Telegram(telegram) => telegram.token(),
             Platform::Twitch(twitch) => twitch.token(),
+            Platform::Quiet(quiet) => quiet.secret(),
         };
-        Seed::of(token, event.as_bytes())
+        Seed::of(token, event)
     }
 
     /// How long an open turn may be silent.
@@ -312,6 +387,7 @@ pub(crate) async fn run_until(
             Ok(mut source) => attend(store, worker, &mut source, asked).await,
             Err(stopped) => stopped,
         },
+        Platform::Quiet(_) => attend(store, worker, &mut Silence, asked).await,
     }
 }
 

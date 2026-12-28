@@ -41,7 +41,8 @@ and reuses Lenticel's connection port to drive deterministic WebAssembly Apps.
 - [`crates/http`](crates/http): Effect port. Sends the container's requests to one service,
   and answers a rerun from the journal instead of sending them again.
 - [`crates/runner`](crates/runner): Runs one Discord bot, Slack app, Telegram or Twitch bot as a child
-  process: one turn at a time, committed with its position, started again when it dies.
+  process: one turn at a time, committed with its position, started again when it dies. Hands it jobs
+  that other programs left too, as requests to the program's own HTTP server.
 - [`hooks/node`](hooks/node): Preload for Node.js and Bun programs. Points their connections at
   Lenticel and tells when a turn is over.
 - [`hooks/python`](hooks/python): The same for asyncio programs in Python.
